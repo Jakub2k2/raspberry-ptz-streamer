@@ -1,0 +1,6 @@
+{
+  "events": [
+    {"name":"Wednesday stream","weekday":"wed","start":"18:00","end":"19:00","preset":1,"enabled":true},
+    {"name":"Sunday stream","weekday":"sun","start":"12:00","end":"13:00","preset":1,"enabled":true}
+  ]
+}
