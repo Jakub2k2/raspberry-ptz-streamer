@@ -2,6 +2,9 @@
 
 Autonomiczny kontroler transmisji dla Raspberry Pi i kamery FEELWORLD POE20X.
 
+> **Pełna specyfikacja projektu:** [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)  
+> Dokument zawiera założenia sprzętowe i programowe, harmonogram, PTZ, YouTube, retencję 24 h, recovery po awarii/zasilaniu, watchdog, panel, deployment, przyszłe AI, kryteria akceptacji oraz listę otwartych parametrów.
+
 ## Zakres v0.1
 
 - RTSP z kamery -> FFmpeg -> YouTube RTMPS
@@ -41,11 +44,17 @@ Panel: `http://ADRES_RASPBERRY:8080`
 
 ## Harmonogram
 
-Domyślnie repo zawiera środę 18:00 i niedzielę 12:00. Czasy końca są przykładowe i MUSZĄ zostać ustawione zgodnie z rzeczywistą transmisją przed wdrożeniem produkcyjnym.
+Znane godziny startu to środa 18:00 i niedziela 12:00. Czasy końca w bieżącym `schedule.json` są wyłącznie wartościami tymczasowymi i muszą zostać ustalone przed produkcją.
 
 ## FEELWORLD POE20X
 
 Adres RTSP i sposób transportu VISCA należy potwierdzić na konkretnej kamerze/firmware. Implementacja PTZ używa konfigurowalnego transportu TCP/UDP i surowych komend VISCA preset recall.
+
+## Dokumentacja
+
+- [Pełne wymagania i założenia](docs/REQUIREMENTS.md)
+- [Architektura](docs/ARCHITECTURE.md)
+- [Procedura wdrożenia i testów](docs/DEPLOYMENT.md)
 
 ## Etapy
 
@@ -54,4 +63,5 @@ Adres RTSP i sposób transportu VISCA należy potwierdzić na konkretnej kamerze
 3. test VISCA/presetów
 4. test harmonogramu
 5. test restartu Raspberry Pi podczas aktywnego okna
-6. dopiero potem produkcja
+6. test zaniku zasilania i recovery
+7. dopiero potem produkcja
