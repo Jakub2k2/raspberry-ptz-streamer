@@ -1,15 +1,42 @@
 name: CI
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  UV_NO_PROGRESS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, docker, backtest, lan]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          persist-credentials: false
+      - name: Set up isolated Python 3.12
+        env:
+          PYTHON_VERSION: "3.12"
+        run: |
+          uv python install "$PYTHON_VERSION"
+          uv venv --clear --seed --python "$PYTHON_VERSION" "$RUNNER_TEMP/ci-venv"
+          echo "$RUNNER_TEMP/ci-venv/bin" >> "$GITHUB_PATH"
       - run: python -m compileall app
-      - run: docker build -t raspberry-ptz-streamer:test .
+      - name: Build Dockerfile with isolated rootless BuildKit
+        run: |
+          buildctl --addr tcp://builder:1234 build \
+            --frontend dockerfile.v0 \
+            --local context=. --local dockerfile=. \
+            --opt platform=linux/amd64 --progress plain
