@@ -3,6 +3,8 @@ from __future__ import annotations
 import collections
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import threading
@@ -44,19 +46,129 @@ def _validate_stream_config(cfg: dict[str, Any]) -> str | None:
     rtsp = str(cfg.get("camera_rtsp_url") or "").strip()
     rtmps = str(cfg.get("youtube_rtmps_url") or "").strip()
     key = str(cfg.get("youtube_stream_key") or "").strip()
+    audio_source = str(cfg.get("audio_source") or "jack").lower()
+    audio_device = str(cfg.get("audio_device") or "").strip()
     if not rtsp or "REPLACE_WITH_CAMERA_PATH" in rtsp:
         return "Brak skonfigurowanego adresu RTSP kamery (camera_rtsp_url)"
     if not rtmps:
         return "Brak adresu YouTube RTMPS (youtube_rtmps_url)"
     if not key or key == "REPLACE_ME":
         return "Brak klucza streamu YouTube (youtube_stream_key)"
+    if audio_source == "jack" and platform.system().lower() == "windows" and not audio_device:
+        devices = list_audio_devices().get("devices") or []
+        if not devices:
+            return "Wybrano audio przez jack (Windows), ale nie podano nazwy urządzenia audio — kliknij 'Wykryj urządzenia audio' w Konfiguracji"
     return None
+
+
+def list_audio_devices() -> dict[str, Any]:
+    """Discover local audio input devices (3.5mm jack / Line-In / Microphone) for FFmpeg."""
+    ffmpeg_bin = resolve_binary("ffmpeg", settings.ffmpeg_path)
+    sys_name = platform.system().lower()
+    devices: list[dict[str, str]] = []
+
+    if sys_name == "darwin":
+        if not ffmpeg_bin:
+            return {"ok": False, "os": "macOS", "devices": [], "error": "Brak ffmpeg w systemie"}
+        try:
+            res = subprocess.run(
+                [ffmpeg_bin, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            in_audio = False
+            for line in (res.stderr or "").splitlines():
+                if "AVFoundation audio devices:" in line:
+                    in_audio = True
+                    continue
+                if in_audio:
+                    m = re.search(r"\[(\d+)\]\s+(.+)$", line)
+                    if m:
+                        devices.append({"id": m.group(1), "name": m.group(2).strip()})
+            return {"ok": True, "os": "macOS", "driver": "avfoundation", "devices": devices}
+        except Exception as exc:
+            return {"ok": False, "os": "macOS", "devices": [], "error": str(exc)}
+
+    if sys_name == "windows":
+        if not ffmpeg_bin:
+            return {"ok": False, "os": "Windows", "devices": [], "error": "Brak ffmpeg w systemie"}
+        try:
+            res = subprocess.run(
+                [ffmpeg_bin, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            for line in (res.stderr or "").splitlines():
+                if "(audio)" in line:
+                    m = re.search(r'"([^"]+)"', line)
+                    if m:
+                        name = m.group(1).strip()
+                        devices.append({"id": name, "name": name})
+            return {"ok": True, "os": "Windows", "driver": "dshow", "devices": devices}
+        except Exception as exc:
+            return {"ok": False, "os": "Windows", "devices": [], "error": str(exc)}
+
+    # Linux (PulseAudio / PipeWire / ALSA)
+    pactl = shutil.which("pactl")
+    if pactl:
+        try:
+            res = subprocess.run([pactl, "list", "short", "sources"], capture_output=True, text=True, timeout=5)
+            for line in (res.stdout or "").splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and ".monitor" not in parts[1]:
+                    devices.append({"id": parts[1], "name": parts[1]})
+            if devices:
+                return {"ok": True, "os": "Linux", "driver": "pulse", "devices": devices}
+        except Exception:
+            pass
+
+    arecord = shutil.which("arecord")
+    if arecord:
+        try:
+            res = subprocess.run([arecord, "-l"], capture_output=True, text=True, timeout=5)
+            for line in (res.stdout or "").splitlines():
+                m = re.search(r"card\s+(\d+):.*?\[([^\]]+)\],\s*device\s+(\d+):.*?\[([^\]]+)\]", line)
+                if m:
+                    dev_id = f"plughw:{m.group(1)},{m.group(3)}"
+                    devices.append({"id": dev_id, "name": f"{m.group(2)} — {m.group(4)} ({dev_id})"})
+            return {"ok": True, "os": "Linux", "driver": "alsa", "devices": devices}
+        except Exception as exc:
+            return {"ok": False, "os": "Linux", "devices": [], "error": str(exc)}
+
+    return {"ok": True, "os": platform.system(), "driver": "default", "devices": [{"id": "default", "name": "Domyślne wejście audio"}]}
+
+
+def _jack_audio_input_args(cfg: dict[str, Any]) -> list[str]:
+    sys_name = platform.system().lower()
+    device = str(cfg.get("audio_device") or "").strip()
+    delay_ms = int(cfg.get("audio_delay_ms") or 0)
+    args: list[str] = ["-thread_queue_size", "512"]
+    if delay_ms != 0:
+        args += ["-itsoffset", f"{delay_ms / 1000.0:.3f}"]
+
+    if sys_name == "windows":
+        if not device:
+            detected = list_audio_devices().get("devices") or []
+            device = detected[0]["id"] if detected else "Microphone"
+        return args + ["-f", "dshow", "-i", f"audio={device}"]
+
+    if sys_name == "darwin":
+        dev_idx = device if device else "0"
+        return args + ["-f", "avfoundation", "-i", f":{dev_idx}"]
+
+    # Linux
+    if device.startswith(("hw:", "plughw:")):
+        return args + ["-f", "alsa", "-i", device]
+    return args + ["-f", "pulse", "-i", device or "default"]
 
 
 def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
     rtsp_url = str(cfg["camera_rtsp_url"]).strip()
     rtsp_transport = str(cfg.get("rtsp_transport") or "tcp").lower()
     video_mode = str(cfg.get("video_mode") or "copy").lower()
+    audio_source = str(cfg.get("audio_source") or "jack").lower()
     audio_bitrate = str(cfg.get("audio_bitrate") or "128k")
     output = f"{str(cfg['youtube_rtmps_url']).rstrip('/')}/{str(cfg['youtube_stream_key']).strip()}"
 
@@ -70,14 +182,23 @@ def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
     if rtsp_url.lower().startswith("rtsp://"):
         cmd += ["-rtsp_transport", rtsp_transport, "-rw_timeout", "10000000"]
 
-    cmd += ["-i", rtsp_url, "-map", "0:v:0", "-map", "0:a:0?"]
+    cmd += ["-thread_queue_size", "512", "-i", rtsp_url]
+
+    if audio_source == "jack":
+        cmd += _jack_audio_input_args(cfg)
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    elif audio_source == "silent":
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
 
     if video_mode == "libx264":
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "60"]
     else:
         cmd += ["-c:v", "copy"]
 
-    cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ar", "44100", "-f", "flv", output]
+    cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ar", "44100", "-ac", "2", "-f", "flv", output]
     return cmd
 
 
@@ -249,6 +370,39 @@ def stop_stream(reason: str = "") -> dict[str, Any]:
             msg += f" ({reason})"
         state.add_log("info", "stream", msg)
     return status()
+
+
+def restart_stream(reason: str = "restart") -> dict[str, Any]:
+    stop_stream(reason=reason)
+    return start_stream(reason=reason)
+
+
+def capture_snapshot(url: str | None = None) -> bytes:
+    """Capture a single JPEG frame from the camera RTSP stream for PTZ framing."""
+    cfg = config_store.get_config()
+    target = (url or str(cfg.get("camera_rtsp_url") or "")).strip()
+    if not target or "REPLACE_WITH_CAMERA_PATH" in target:
+        raise ValueError("Brak skonfigurowanego adresu RTSP kamery")
+
+    ffmpeg_bin = resolve_binary("ffmpeg", settings.ffmpeg_path)
+    if not ffmpeg_bin:
+        raise RuntimeError("Nie znaleziono ffmpeg w systemie")
+
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+    if target.lower().startswith("rtsp://"):
+        rtsp_transport = str(cfg.get("rtsp_transport") or "tcp").lower()
+        cmd += ["-rtsp_transport", rtsp_transport, "-rw_timeout", "5000000"]
+    cmd += ["-i", target, "-frames:v", "1", "-q:v", "5", "-f", "image2", "-vcodec", "mjpeg", "pipe:1"]
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=8)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Timeout pobierania podglądu z kamery (8 s)") from exc
+
+    if res.returncode != 0 or not res.stdout:
+        err = (res.stderr.decode("utf-8", errors="ignore") or f"Kod błędu {res.returncode}").strip()
+        raise RuntimeError(f"Nie udało się pobrać klatki: {err}")
+    return res.stdout
 
 
 def status() -> dict[str, Any]:

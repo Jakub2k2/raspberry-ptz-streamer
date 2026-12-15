@@ -20,22 +20,30 @@ Autonomiczny kontroler transmisji dla laptopa (v1 testowa) oraz Raspberry Pi i k
 
 ## Szybki start na laptopie (macOS / Linux / Windows) — bez Dockera
 
-**macOS / Linux:**
-```bash
-chmod +x scripts/run-local.sh
-./scripts/run-local.sh
-```
+### 1. Pierwsza instalacja (instaluje Python, FFmpeg i pakiety)
 
-**Windows:**
-Kliknij dwukrotnie `scripts\run-local.bat` (wymagany Python 3.11+ i `ffmpeg` w `PATH`).
+- **Windows:** kliknij dwukrotnie `scripts\install-laptop.bat`
+- **macOS / Linux:**
+  ```bash
+  chmod +x scripts/install-laptop.sh scripts/run-local.sh
+  ./scripts/install-laptop.sh
+  ```
 
-Następnie otwórz w przeglądarce: **http://127.0.0.1:8080**
+### 2. Uruchomienie
 
-- Nie musisz tworzyć pliku `.env` — wszystko skonfigurujesz z zakładki **Konfiguracja** w panelu WWW.
-- **Ochrona przed usypianiem laptopa (Keep-Awake):** domyślnie włączona (`KEEP_AWAKE_MODE=always`) — używa natywnie `SetThreadExecutionState` (Windows), `caffeinate -i -s` (macOS) lub `systemd-inhibit` (Linux), dzięki czemu laptop nie uśnie ani podczas transmisji, ani czekając na harmonogram.
-  - **Ważne na laptopie:** podłącz zasilacz i (jeśli zamykasz klapę) ustaw w opcjach zasilania systemu akcję zamknięcia pokrywy na **„Nic nie rób”** (Windows) lub zostaw otwartą klapę / podłączony monitor (macOS).
-- Jeśli testujesz na laptopie bez podłączonej kamery, włącz opcję **Tryb symulacji (DRY-RUN)** w zakładce **Konfiguracja**.
-- Do prawdziwego streamingu wymagany jest `ffmpeg` (macOS: `brew install ffmpeg`, Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`).
+- **Windows:** kliknij dwukrotnie `scripts\run-local.bat`
+- **macOS / Linux:** `./scripts/run-local.sh`
+
+Następnie otwórz w przeglądarce:
+- na tym laptopie: **http://127.0.0.1:8080**
+- z telefonu w tej samej sieci Wi-Fi/LAN: **http://ADRES_IP_LAPTOPA:8080** (możesz ustawić opcjonalny **PIN** w zakładce *Konfiguracja*).
+
+### 3. Dźwięk przez wejście Jack 3.5 mm i YouTube
+
+- Domyślne źródło dźwięku to **`jack`** (wejście Jack 3.5 mm / Line-In laptopa). W zakładce **Konfiguracja → Audio** kliknij **🎙 Wykryj**, aby wybrać konkretne wejście audio oraz w razie potrzeby skorygować **Opóźnienie audio A/V (ms)** (np. `400` ms, gdy obraz RTSP jest lekko opóźniony względem jacka).
+- W zakładce **Konfiguracja → YouTube RTMPS** wklej swój klucz streamu. W YouTube Studio włącz **Automatyczne uruchamianie** i **Automatyczne zatrzymywanie**.
+- **Ochrona przed usypianiem laptopa (Keep-Awake):** domyślnie włączona (`KEEP_AWAKE_MODE=always`) — używa natywnie `SetThreadExecutionState` (Windows), `caffeinate -i -s` (macOS) lub `systemd-inhibit` (Linux). Podłącz zasilacz i ustaw w systemie akcję zamknięcia klapy na **„Nic nie rób”**.
+- **Migracja na Raspberry Pi:** użyj przycisków **Eksport / Import kopii JSON** w zakładce *Konfiguracja*.
 
 ### Uruchomienie na laptopie w Dockerze (macOS / Windows)
 

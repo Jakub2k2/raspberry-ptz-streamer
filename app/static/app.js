@@ -33,6 +33,10 @@ function showToast(msg, kind = "ok") {
 async function api(path, options = {}) {
   const opts = { headers: { "Content-Type": "application/json" }, ...options };
   const res = await fetch(path, opts);
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    document.getElementById("pinOverlay").hidden = false;
+    throw new Error("Wymagany PIN panelu");
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.detail || `Błąd HTTP ${res.status}`);
@@ -103,6 +107,19 @@ async function refreshStatus() {
     modeBadge.className = `badge ${mCls}`;
 
     document.getElementById("dryRunBadge").hidden = !s.config_summary.dry_run;
+    document.getElementById("btnLogout").hidden = !s.config_summary.panel_pin_set;
+
+    const banner = document.getElementById("manualBanner");
+    if (mode !== "auto") {
+      const exp = s.control.manual_override_expires_at
+        ? ` — automatyczny powrót do AUTO: ${fmtIso(s.control.manual_override_expires_at)}`
+        : " — brak automatycznego wygasania";
+      document.getElementById("manualBannerText").textContent =
+        `Aktywny ${mText} (harmonogram wstrzymany)${exp}`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
 
     const heroState = document.getElementById("heroState");
     heroState.textContent = live ? (s.stream.dry_run_active ? "LIVE (SYMULACJA)" : "LIVE") : "STOPPED";
@@ -128,8 +145,14 @@ async function refreshStatus() {
 
     // Health card
     const h = s.health;
+    const audioMap = {
+      jack: `Jack 3.5 mm (${esc(s.config_summary.audio_device || "domyślne")})`,
+      rtsp: "Z kamery (RTSP)",
+      silent: "Cisza (test)",
+    };
     document.getElementById("dashHealth").innerHTML = [
       kvRow("Port RTSP kamery", h.camera_rtsp_port ? `OK (${esc(h.camera_endpoint || "dry-run")})` : `Niedostępny (${esc(h.camera_endpoint || "brak")})`, h.camera_rtsp_port ? "ok-text" : "err-text"),
+      kvRow("Źródło audio", audioMap[s.config_summary.audio_source] || esc(s.config_summary.audio_source)),
       kvRow("YouTube RTMPS", h.youtube_reachable ? "Dostępny" : "Brak połączenia", h.youtube_reachable ? "ok-text" : "err-text"),
       kvRow("FFmpeg / FFprobe", `${s.stream.ffmpeg_available ? "OK" : "Brak"} / ${s.stream.ffprobe_available ? "OK" : "Brak"}`, s.stream.ffmpeg_available ? "ok-text" : "err-text"),
       kvRow("Klucz YouTube", s.config_summary.youtube_stream_key_set ? "Skonfigurowany" : "Nie ustawiony", s.config_summary.youtube_stream_key_set ? "ok-text" : "warn-text"),
@@ -213,6 +236,15 @@ document.getElementById("btnStop").addEventListener("click", async () => {
   try {
     await api("/api/stream/stop", { method: "POST" });
     showToast("Zatrzymano ręcznie (tryb MANUAL STOP)");
+    refreshStatus();
+    loadLogs();
+  } catch (e) { showToast(e.message, "error"); }
+});
+
+document.getElementById("btnRestart").addEventListener("click", async () => {
+  try {
+    await api("/api/stream/restart", { method: "POST" });
+    showToast("Zrestartowano proces FFmpeg z bieżącymi ustawieniami");
     refreshStatus();
     loadLogs();
   } catch (e) { showToast(e.message, "error"); }
@@ -473,9 +505,13 @@ async function loadConfig() {
     }
   }
   form.elements.namedItem("youtube_stream_key").value = "";
+  form.elements.namedItem("panel_pin").value = "";
   document.getElementById("streamKeyStatus").textContent = currentConfig.youtube_stream_key_set
     ? `(zapisany: ${currentConfig.youtube_stream_key_masked})`
     : "(brak)";
+  document.getElementById("panelPinStatus").textContent = currentConfig.panel_pin_set
+    ? "(ustawiony — panel chroniony)"
+    : "(wyłączony)";
 }
 
 document.getElementById("configForm").addEventListener("submit", async (e) => {
@@ -491,16 +527,22 @@ document.getElementById("configForm").addEventListener("submit", async (e) => {
     startup_preset: Number(fd.get("startup_preset")),
     idle_preset: Number(fd.get("idle_preset")),
     return_to_idle_preset: e.target.elements.namedItem("return_to_idle_preset").checked,
+    audio_source: fd.get("audio_source"),
+    audio_device: fd.get("audio_device"),
+    audio_delay_ms: Number(fd.get("audio_delay_ms")),
+    audio_bitrate: fd.get("audio_bitrate"),
     youtube_rtmps_url: fd.get("youtube_rtmps_url"),
     video_mode: fd.get("video_mode"),
-    audio_bitrate: fd.get("audio_bitrate"),
     stream_restart_seconds: Number(fd.get("stream_restart_seconds")),
     tz: fd.get("tz"),
+    manual_override_timeout_minutes: Number(fd.get("manual_override_timeout_minutes")),
     keep_awake_mode: fd.get("keep_awake_mode"),
     dry_run: e.target.elements.namedItem("dry_run").checked,
   };
   const newKey = String(fd.get("youtube_stream_key") || "").trim();
   if (newKey) payload.youtube_stream_key = newKey;
+  const newPin = String(fd.get("panel_pin") || "").trim();
+  if (newPin) payload.panel_pin = newPin;
 
   try {
     await api("/api/config", { method: "PUT", body: JSON.stringify(payload) });
@@ -520,6 +562,123 @@ document.getElementById("btnClearKey").addEventListener("click", async () => {
     await refreshStatus();
     showToast("Wyczyszczono klucz YouTube");
   } catch (err) { showToast(err.message, "error"); }
+});
+
+document.getElementById("btnClearPin").addEventListener("click", async () => {
+  if (!confirm("Czy usunąć PIN dostępu do panelu?")) return;
+  try {
+    await api("/api/config", { method: "PUT", body: JSON.stringify({ clear_panel_pin: true }) });
+    await loadConfig();
+    await refreshStatus();
+    showToast("Usunięto PIN panelu");
+  } catch (err) { showToast(err.message, "error"); }
+});
+
+document.getElementById("btnDetectAudio").addEventListener("click", async () => {
+  const box = document.getElementById("audioDevicesList");
+  box.hidden = false;
+  box.innerHTML = "Wykrywanie urządzeń audio...";
+  try {
+    const res = await api("/api/diagnostics/audio-devices");
+    if (!res.ok) {
+      box.innerHTML = `<span class="err-text">Błąd: ${esc(res.error)}</span>`;
+      return;
+    }
+    const devs = res.devices || [];
+    if (!devs.length) {
+      box.innerHTML = `<span class="warn-text">Nie wykryto wejść audio (${esc(res.os)}). Podłącz kabel jack 3.5 mm i spróbuj ponownie.</span>`;
+      return;
+    }
+    box.innerHTML = `<div><strong>Wykryte wejścia audio (${esc(res.os)} / ${esc(res.driver)}):</strong> kliknij, aby wybrać</div>
+      <div class="chip-list">${devs.map((d) =>
+        `<button type="button" class="btn btn-sm btn-secondary" onclick="selectAudioDevice(${JSON.stringify(d.id)})">${esc(d.name)} <small>(${esc(d.id)})</small></button>`
+      ).join("")}</div>`;
+  } catch (err) {
+    box.innerHTML = `<span class="err-text">Błąd: ${esc(err.message)}</span>`;
+  }
+});
+
+window.selectAudioDevice = (id) => {
+  document.getElementById("audioDeviceInput").value = id;
+  showToast(`Wybrano urządzenie audio: ${id} (kliknij Zapisz konfigurację)`);
+};
+
+document.getElementById("btnRefreshSnapshot").addEventListener("click", async () => {
+  const img = document.getElementById("snapshotImg");
+  const ph = document.getElementById("snapshotPlaceholder");
+  ph.hidden = false;
+  ph.textContent = "Pobieranie klatki z kamery...";
+  try {
+    const res = await fetch(`/api/ptz/snapshot?t=${Date.now()}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Błąd HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    const objUrl = URL.createObjectURL(blob);
+    img.dataset.url = objUrl;
+    img.src = objUrl;
+    img.hidden = false;
+    ph.hidden = true;
+  } catch (err) {
+    img.hidden = true;
+    ph.hidden = false;
+    ph.textContent = `Podgląd niedostępny: ${err.message}`;
+  }
+});
+
+document.getElementById("btnExportBackup").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/backup/export");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `ptz-streamer-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    showToast("Pobrano kopię konfiguracji i harmonogramu");
+  } catch (err) { showToast(err.message, "error"); }
+});
+
+document.getElementById("btnImportBackup").addEventListener("click", () => {
+  document.getElementById("importFileInput").click();
+});
+
+document.getElementById("importFileInput").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    await api("/api/backup/import", { method: "POST", body: JSON.stringify(parsed) });
+    await loadConfig();
+    currentSchedule = await api("/api/schedule");
+    renderSchedule();
+    await refreshStatus();
+    showToast("Zaimportowano konfigurację i harmonogram");
+  } catch (err) {
+    showToast(`Błąd importu: ${err.message}`, "error");
+  } finally {
+    e.target.value = "";
+  }
+});
+
+document.getElementById("pinForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pin = document.getElementById("pinInput").value;
+  document.getElementById("pinError").textContent = "";
+  try {
+    await api("/api/auth/login", { method: "POST", body: JSON.stringify({ pin }) });
+    document.getElementById("pinOverlay").hidden = true;
+    document.getElementById("pinInput").value = "";
+    await initData();
+  } catch (err) {
+    document.getElementById("pinError").textContent = err.message;
+  }
+});
+
+document.getElementById("btnLogout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  document.getElementById("pinOverlay").hidden = false;
 });
 
 document.getElementById("btnProbeRtsp").addEventListener("click", async () => {
@@ -552,7 +711,9 @@ document.getElementById("btnClearLogs").addEventListener("click", async () => {
   showToast("Wyczyszczono dziennik zdarzeń");
 });
 
-async function init() {
+let timersStarted = false;
+
+async function initData() {
   try {
     await loadConfig();
     currentSchedule = await api("/api/schedule");
@@ -562,8 +723,22 @@ async function init() {
   } catch (err) {
     showToast(`Błąd inicjalizacji: ${err.message}`, "error");
   }
-  setInterval(refreshStatus, 5000);
-  setInterval(loadLogs, 10000);
+  if (!timersStarted) {
+    timersStarted = true;
+    setInterval(refreshStatus, 5000);
+    setInterval(loadLogs, 10000);
+  }
+}
+
+async function init() {
+  try {
+    const auth = await api("/api/auth/status");
+    if (auth.pin_required && !auth.authenticated) {
+      document.getElementById("pinOverlay").hidden = false;
+      return;
+    }
+  } catch {}
+  await initData();
 }
 
 init();

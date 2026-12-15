@@ -222,3 +222,67 @@ def test_keep_awake_modes():
     # "off" always disables
     st_off = power.manager.reconcile("off", stream_desired=True)
     assert st_off["active"] is False
+
+
+def test_jack_audio_command_and_delay():
+    cfg = {
+        "camera_rtsp_url": "rtsp://192.168.1.100:554/live/av0",
+        "rtsp_transport": "tcp",
+        "video_mode": "copy",
+        "audio_source": "jack",
+        "audio_device": "0",
+        "audio_delay_ms": 400,
+        "audio_bitrate": "128k",
+        "youtube_rtmps_url": "rtmps://a.rtmps.youtube.com/live2",
+        "youtube_stream_key": "test-key-123",
+    }
+    cmd = stream._build_command("/usr/bin/ffmpeg", cfg)
+    assert "-itsoffset" in cmd
+    assert "0.400" in cmd
+    assert "-map" in cmd
+    assert "1:a:0" in cmd
+
+
+def test_manual_override_auto_expires():
+    config_store.update_config({"dry_run": True})
+    tz = ZoneInfo("Europe/Warsaw")
+    state.set_mode("manual_stop", "test", timeout_minutes=1)
+    # Simulate time 2 hours later -> must auto-return to "auto"
+    future = datetime(2030, 1, 1, 12, 0, tzinfo=tz)
+    res = scheduler.tick(now_override=future)
+    assert res["mode"] == "auto"
+    assert state.load()["mode"] == "auto"
+
+
+def test_pin_auth_and_backup_export_import():
+    with TestClient(main.app) as client:
+        # Configure PIN and secret key
+        r = client.put(
+            "/api/config",
+            json={"panel_pin": "1234", "youtube_stream_key": "secret-key-999", "audio_source": "jack", "audio_delay_ms": 350},
+        )
+        assert r.status_code == 200
+
+        # Without login cookie: /api/status is 401, /health stays 200
+        assert client.get("/api/status").status_code == 401
+        assert client.get("/health").status_code == 200
+
+        # Wrong PIN -> 401
+        assert client.post("/api/auth/login", json={"pin": "0000"}).status_code == 401
+
+        # Correct PIN -> 200 + cookie allows access
+        assert client.post("/api/auth/login", json={"pin": "1234"}).status_code == 200
+        assert client.get("/api/status").status_code == 200
+
+        # Export backup does NOT leak secrets
+        backup = client.get("/api/backup/export").json()
+        assert "youtube_stream_key" not in backup["config"]
+        assert "panel_pin" not in backup["config"]
+        assert backup["config"]["audio_source"] == "jack"
+        assert backup["config"]["audio_delay_ms"] == 350
+
+        # Import backup succeeds
+        backup["config"]["audio_delay_ms"] = 500
+        imp = client.post("/api/backup/import", json=backup)
+        assert imp.status_code == 200
+        assert client.get("/api/config").json()["audio_delay_ms"] == 500

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import platform
+import secrets
 import socket
 import sys
 from contextlib import asynccontextmanager
@@ -9,8 +12,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -19,6 +22,23 @@ from .settings import settings
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 bg_scheduler = BackgroundScheduler()
+_AUTH_SECRET = secrets.token_hex(32)
+_AUTH_COOKIE = "ptz_auth"
+
+
+def _pin_token(pin: str) -> str:
+    return hmac.new(_AUTH_SECRET.encode("utf-8"), pin.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _is_authenticated(request: Request) -> bool:
+    pin = str(config_store.get_config().get("panel_pin") or "").strip()
+    if not pin:
+        return True
+    header_pin = request.headers.get("x-panel-pin", "").strip()
+    if header_pin and hmac.compare_digest(header_pin, pin):
+        return True
+    cookie_val = request.cookies.get(_AUTH_COOKIE, "")
+    return bool(cookie_val and hmac.compare_digest(cookie_val, _pin_token(pin)))
 
 
 @asynccontextmanager
@@ -49,8 +69,22 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Raspberry PTZ Streamer", version="1.0.0", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def pin_auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and not path.startswith("/api/auth/"):
+        if not _is_authenticated(request):
+            return JSONResponse({"detail": "Wymagany PIN panelu"}, status_code=401)
+    return await call_next(request)
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class PinLoginRequest(BaseModel):
+    pin: str
 
 
 class PtzMoveRequest(BaseModel):
@@ -127,6 +161,29 @@ def health():
     }
 
 
+@app.get("/api/auth/status")
+def api_auth_status(request: Request):
+    pin = str(config_store.get_config().get("panel_pin") or "").strip()
+    return {"pin_required": bool(pin), "authenticated": _is_authenticated(request)}
+
+
+@app.post("/api/auth/login")
+def api_auth_login(req: PinLoginRequest, response: Response):
+    pin = str(config_store.get_config().get("panel_pin") or "").strip()
+    if not pin:
+        return {"ok": True, "pin_required": False}
+    if not hmac.compare_digest(req.pin.strip(), pin):
+        raise HTTPException(401, "Nieprawidłowy PIN")
+    response.set_cookie(_AUTH_COOKIE, _pin_token(pin), httponly=True, samesite="lax", max_age=86400 * 14)
+    return {"ok": True, "pin_required": True}
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(response: Response):
+    response.delete_cookie(_AUTH_COOKIE)
+    return {"ok": True}
+
+
 @app.get("/api/status")
 def api_status():
     cfg = config_store.get_public_config()
@@ -139,6 +196,7 @@ def api_status():
         "control": {
             "mode": st.get("mode", "auto"),
             "manual_override_at": st.get("manual_override_at"),
+            "manual_override_expires_at": st.get("manual_override_expires_at"),
         },
         "ptz": {
             "last_preset": st.get("last_preset"),
@@ -162,6 +220,9 @@ def api_status():
         "config_summary": {
             "dry_run": cfg.get("dry_run", False),
             "tz": cfg.get("tz"),
+            "audio_source": cfg.get("audio_source", "jack"),
+            "audio_device": cfg.get("audio_device", ""),
+            "panel_pin_set": cfg.get("panel_pin_set", False),
             "youtube_stream_key_set": cfg.get("youtube_stream_key_set", False),
             "camera_rtsp_configured": bool(
                 cfg.get("camera_rtsp_url") and "REPLACE_WITH_CAMERA_PATH" not in str(cfg.get("camera_rtsp_url"))
@@ -177,20 +238,28 @@ def api_status():
 
 @app.post("/api/stream/start")
 def api_stream_start():
-    state.set_mode("manual_start", "przycisk START w panelu")
-    st = stream.start_stream(reason="ręczny START")
     cfg = config_store.get_config()
+    timeout_min = int(cfg.get("manual_override_timeout_minutes") or 0)
+    state.set_mode("manual_start", "przycisk START w panelu", timeout_minutes=timeout_min)
+    st = stream.start_stream(reason="ręczny START")
     power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), True)
     return {"mode": "manual_start", "stream": st}
 
 
 @app.post("/api/stream/stop")
 def api_stream_stop():
-    state.set_mode("manual_stop", "przycisk STOP w panelu")
-    st = stream.stop_stream(reason="ręczny STOP")
     cfg = config_store.get_config()
+    timeout_min = int(cfg.get("manual_override_timeout_minutes") or 0)
+    state.set_mode("manual_stop", "przycisk STOP w panelu", timeout_minutes=timeout_min)
+    st = stream.stop_stream(reason="ręczny STOP")
     power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), False)
     return {"mode": "manual_stop", "stream": st}
+
+
+@app.post("/api/stream/restart")
+def api_stream_restart():
+    st = stream.restart_stream(reason="ręczny restart z panelu")
+    return {"ok": True, "stream": st}
 
 
 @app.post("/api/mode/auto")
@@ -288,6 +357,38 @@ def api_probe_rtsp(req: ProbeRequest | None = None):
     level = "info" if result.get("ok") else "warning"
     state.add_log(level, "diagnostics", f"Test RTSP ffprobe: {'OK' if result.get('ok') else result.get('error')}")
     return result
+
+
+@app.get("/api/diagnostics/audio-devices")
+def api_audio_devices():
+    return stream.list_audio_devices()
+
+
+@app.get("/api/ptz/snapshot")
+def api_ptz_snapshot():
+    try:
+        jpeg = stream.capture_snapshot()
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/backup/export")
+def api_backup_export():
+    return config_store.export_backup()
+
+
+@app.post("/api/backup/import")
+def api_backup_import(payload: dict[str, Any]):
+    try:
+        imported = config_store.import_backup(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    state.add_log("info", "config", "Zaimportowano kopię konfiguracji/harmonogramu")
+    sched_mod.tick()
+    return {"ok": True, **imported}
 
 
 @app.get("/api/logs")

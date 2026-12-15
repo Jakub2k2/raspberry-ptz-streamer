@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -124,8 +124,22 @@ def tick(now_override: datetime | None = None) -> dict[str, Any]:
 
         tz = ZoneInfo(str(cfg.get("tz") or "Europe/Warsaw"))
         now = now_override.astimezone(tz) if now_override else datetime.now(tz)
+        now_utc = now.astimezone(timezone.utc)
         now_minute = now.hour * 60 + now.minute
         _last_tick_at = state.utcnow()
+
+        # Auto-expire manual override so a forgotten manual STOP/START never ruins future broadcasts
+        expires_raw = st.get("manual_override_expires_at")
+        if mode in ("manual_start", "manual_stop") and expires_raw:
+            try:
+                expires_dt = datetime.fromisoformat(str(expires_raw))
+                if expires_dt.tzinfo is None:
+                    expires_dt = expires_dt.replace(tzinfo=timezone.utc)
+                if now_utc >= expires_dt:
+                    state.set_mode("auto", "automatyczny powrót po upływie limitu czasu ręcznego sterowania")
+                    mode = "auto"
+            except ValueError:
+                pass
 
         events = sched.get("events") or []
         active = find_active_event(events, now)

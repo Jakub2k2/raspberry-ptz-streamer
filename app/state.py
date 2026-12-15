@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ def _default_state() -> dict[str, Any]:
     return {
         "mode": "auto",  # "auto" | "manual_start" | "manual_stop"
         "manual_override_at": None,
+        "manual_override_expires_at": None,
         "boot_count": 0,
         "last_boot_at": None,
         "last_restart_reason": None,
@@ -81,17 +82,24 @@ def record_boot(reason: str = "startup") -> dict[str, Any]:
         return data
 
 
-def set_mode(mode: str, reason: str = "") -> dict[str, Any]:
+def set_mode(mode: str, reason: str = "", timeout_minutes: int = 0) -> dict[str, Any]:
     if mode not in ("auto", "manual_start", "manual_stop"):
         raise ValueError(f"Nieprawidłowy tryb sterowania: {mode}")
     with LOCK:
         data = load()
+        now = datetime.now(timezone.utc)
         data["mode"] = mode
-        data["manual_override_at"] = None if mode == "auto" else utcnow()
+        data["manual_override_at"] = None if mode == "auto" else now.isoformat()
+        if mode != "auto" and timeout_minutes > 0:
+            data["manual_override_expires_at"] = (now + timedelta(minutes=timeout_minutes)).isoformat()
+        else:
+            data["manual_override_expires_at"] = None
         save(data)
         msg = f"Zmiana trybu sterowania na: {mode}"
         if reason:
             msg += f" ({reason})"
+        if mode != "auto" and timeout_minutes > 0:
+            msg += f" [auto-powrót do AUTO za {timeout_minutes} min]"
         add_log("info", "control", msg)
         return data
 

@@ -54,8 +54,13 @@ def _default_config() -> dict[str, Any]:
         "return_to_idle_preset": settings.return_to_idle_preset,
         "stream_restart_seconds": settings.stream_restart_seconds,
         "video_mode": settings.video_mode,
+        "audio_source": settings.audio_source.lower(),
+        "audio_device": settings.audio_device,
+        "audio_delay_ms": settings.audio_delay_ms,
         "audio_bitrate": settings.audio_bitrate,
         "rtsp_transport": settings.rtsp_transport,
+        "manual_override_timeout_minutes": settings.manual_override_timeout_minutes,
+        "panel_pin": settings.panel_pin,
         "dry_run": settings.dry_run,
         "keep_awake_mode": settings.keep_awake_mode.lower(),
         "presets": list(DEFAULT_PRESETS),
@@ -88,10 +93,13 @@ def get_public_config() -> dict[str, Any]:
     cfg = get_config()
     raw_key = str(cfg.get("youtube_stream_key") or "")
     is_placeholder = raw_key.strip() in ("", "REPLACE_ME")
+    raw_pin = str(cfg.get("panel_pin") or "").strip()
     public = dict(cfg)
     public.pop("youtube_stream_key", None)
+    public.pop("panel_pin", None)
     public["youtube_stream_key_set"] = not is_placeholder
     public["youtube_stream_key_masked"] = "" if is_placeholder else _mask_secret(raw_key)
+    public["panel_pin_set"] = bool(raw_pin)
     return public
 
 
@@ -165,11 +173,41 @@ def validate_config_patch(patch: dict[str, Any], current: dict[str, Any]) -> dic
             raise ValueError("video_mode musi być 'copy' lub 'libx264'")
         merged["video_mode"] = vm
 
+    if "audio_source" in patch:
+        asrc = str(patch["audio_source"]).strip().lower()
+        if asrc not in ("jack", "rtsp", "silent"):
+            raise ValueError("audio_source musi być 'jack', 'rtsp' lub 'silent'")
+        merged["audio_source"] = asrc
+
+    if "audio_device" in patch:
+        merged["audio_device"] = str(patch["audio_device"]).strip()
+
+    if "audio_delay_ms" in patch:
+        delay = int(patch["audio_delay_ms"])
+        if not -5000 <= delay <= 5000:
+            raise ValueError("audio_delay_ms musi być w zakresie -5000..5000 ms")
+        merged["audio_delay_ms"] = delay
+
     if "audio_bitrate" in patch:
         ab = str(patch["audio_bitrate"]).strip()
         if ab not in ("64k", "96k", "128k", "160k", "192k", "256k"):
             raise ValueError("audio_bitrate musi być jedną z wartości: 64k, 96k, 128k, 160k, 192k, 256k")
         merged["audio_bitrate"] = ab
+
+    if "manual_override_timeout_minutes" in patch:
+        tmin = int(patch["manual_override_timeout_minutes"])
+        if not 0 <= tmin <= 1440:
+            raise ValueError("manual_override_timeout_minutes musi być w zakresie 0..1440")
+        merged["manual_override_timeout_minutes"] = tmin
+
+    if patch.get("clear_panel_pin"):
+        merged["panel_pin"] = ""
+    elif "panel_pin" in patch:
+        new_pin = str(patch["panel_pin"]).strip()
+        if new_pin:
+            if len(new_pin) < 4:
+                raise ValueError("PIN panelu musi mieć co najmniej 4 znaki")
+            merged["panel_pin"] = new_pin
 
     if "rtsp_transport" in patch:
         rt = str(patch["rtsp_transport"]).strip().lower()
@@ -329,3 +367,32 @@ def save_schedule(payload: dict[str, Any]) -> dict[str, Any]:
         data = {"events": events}
         _atomic_write_json(_schedule_path(), data)
         return data
+
+
+def export_backup() -> dict[str, Any]:
+    """Export configuration (without secrets) and schedule for easy laptop -> Pi migration."""
+    with LOCK:
+        cfg = get_public_config()
+        cfg.pop("youtube_stream_key_set", None)
+        cfg.pop("youtube_stream_key_masked", None)
+        cfg.pop("panel_pin_set", None)
+        sched = get_schedule()
+        return {
+            "schema_version": 1,
+            "config": cfg,
+            "schedule": sched,
+        }
+
+
+def import_backup(payload: dict[str, Any]) -> dict[str, Any]:
+    with LOCK:
+        if not isinstance(payload, dict):
+            raise ValueError("Plik kopii musi być obiektem JSON")
+        result: dict[str, Any] = {}
+        if isinstance(payload.get("config"), dict):
+            result["config"] = update_config(payload["config"])
+        if isinstance(payload.get("schedule"), dict):
+            result["schedule"] = save_schedule(payload["schedule"])
+        if not result:
+            raise ValueError("Plik kopii nie zawiera sekcji 'config' ani 'schedule'")
+        return result

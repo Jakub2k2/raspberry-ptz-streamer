@@ -28,8 +28,13 @@ class Settings(BaseSettings):
 
     stream_restart_seconds: int = 10
     video_mode: str = "copy"
+    audio_source: str = "jack"  # "jack" | "rtsp" | "silent"
+    audio_device: str = ""
+    audio_delay_ms: int = 0
     audio_bitrate: str = "128k"
     rtsp_transport: str = "tcp"
+    manual_override_timeout_minutes: int = 120
+    panel_pin: str = ""
     dry_run: bool = False
     keep_awake_mode: str = "always"  # "always" | "streaming" | "off"
 

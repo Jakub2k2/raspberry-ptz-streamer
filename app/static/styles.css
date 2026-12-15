@@ -313,3 +313,50 @@ input:focus, select:focus { outline: 2px solid var(--primary); border-color: tra
 }
 .toast.error { border-color: var(--danger); color: #fca5a5; }
 .toast.ok { border-color: var(--success); color: #86efac; }
+
+.banner-warn {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: var(--radius);
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid var(--warning);
+  color: #fde68a;
+  font-weight: 600;
+  flex-wrap: wrap;
+}
+
+.snapshot-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-height: 180px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 10px;
+}
+.snapshot-box img {
+  max-width: 100%;
+  max-height: 380px;
+  border-radius: 6px;
+  display: block;
+}
+
+.chip-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.pin-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(14, 17, 23, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 200;
+  padding: 16px;
+}
+.pin-overlay[hidden] { display: none; }
+.pin-card { width: 100%; max-width: 380px; }
