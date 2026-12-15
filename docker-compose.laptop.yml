@@ -1,0 +1,5 @@
+services:
+  controller:
+    network_mode: bridge
+    ports:
+      - "8080:8080"

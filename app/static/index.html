@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raspberry PTZ Streamer — Panel sterowania</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="liveDot"></div>
+      <div>
+        <h1>PTZ Streamer</h1>
+        <span class="subtitle" id="clockText">Ładowanie...</span>
+      </div>
+    </div>
+    <div class="header-badges">
+      <span class="badge badge-neutral" id="dryRunBadge" hidden>DRY-RUN</span>
+      <span class="badge badge-neutral" id="modeBadge">TRYB: —</span>
+      <span class="badge badge-stop" id="streamBadge">STOPPED</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="dashboard">Panel główny</button>
+    <button class="tab" data-tab="schedule">Harmonogram</button>
+    <button class="tab" data-tab="ptz">PTZ i Presety</button>
+    <button class="tab" data-tab="config">Konfiguracja</button>
+    <button class="tab" data-tab="logs">Logi i Diagnostyka</button>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast" hidden></div>
+
+    <!-- DASHBOARD -->
+    <section class="panel active" id="tab-dashboard">
+      <div class="card hero-card">
+        <div class="hero-status">
+          <div>
+            <div class="label">Stan transmisji</div>
+            <div class="hero-state" id="heroState">STOPPED</div>
+            <div class="muted" id="heroDetail">Oczekiwanie na dane...</div>
+          </div>
+          <div class="hero-actions">
+            <button class="btn btn-success btn-lg" id="btnStart">▶ START</button>
+            <button class="btn btn-danger btn-lg" id="btnStop">■ STOP</button>
+            <button class="btn btn-secondary btn-lg" id="btnAuto">⟳ Wróć do AUTO</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3>Harmonogram</h3>
+          <div id="dashSchedule" class="kv-list"></div>
+        </div>
+        <div class="card">
+          <h3>Kamera, Sieć i FFmpeg</h3>
+          <div id="dashHealth" class="kv-list"></div>
+        </div>
+        <div class="card">
+          <h3>Watchdog i YouTube</h3>
+          <div id="dashWatchdog" class="kv-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>Szybkie presety PTZ</h3>
+          <span class="muted" id="dashLastPreset">Ostatni preset: —</span>
+        </div>
+        <div id="dashPresets" class="preset-strip"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>Ostatnie zdarzenia</h3>
+          <button class="btn btn-sm btn-ghost" onclick="switchTab('logs')">Zobacz wszystkie →</button>
+        </div>
+        <div id="dashLogs" class="log-list compact"></div>
+      </div>
+    </section>
+
+    <!-- SCHEDULE -->
+    <section class="panel" id="tab-schedule">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Harmonogram transmisji</h2>
+            <p class="muted">Obsługuje zdarzenia tygodniowe oraz zmiany presetów względne (START + min) i absolutne (HH:MM). Zmiany zapisują się w <code>data/schedule.json</code> i uruchamiają natychmiastową rekoncyliację.</p>
+          </div>
+          <div class="row-actions">
+            <button class="btn btn-secondary" id="btnAddEvent">+ Dodaj transmisję</button>
+            <button class="btn btn-primary" id="btnSaveSchedule">💾 Zapisz harmonogram</button>
+          </div>
+        </div>
+        <div id="scheduleList" class="schedule-list"></div>
+      </div>
+    </section>
+
+    <!-- PTZ -->
+    <section class="panel" id="tab-ptz">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Sterowanie PTZ (VISCA)</h3>
+          <p class="muted">Przytrzymaj kierunek, aby poruszać kamerą, lub użyj przycisków STOP / HOME.</p>
+          <div class="dpad">
+            <button class="btn btn-secondary ptz-move" data-dir="up_left">↖</button>
+            <button class="btn btn-secondary ptz-move" data-dir="up">▲</button>
+            <button class="btn btn-secondary ptz-move" data-dir="up_right">↗</button>
+            <button class="btn btn-secondary ptz-move" data-dir="left">◀</button>
+            <button class="btn btn-danger" id="btnPtzStop">STOP</button>
+            <button class="btn btn-secondary ptz-move" data-dir="right">▶</button>
+            <button class="btn btn-secondary ptz-move" data-dir="down_left">↙</button>
+            <button class="btn btn-secondary ptz-move" data-dir="down">▼</button>
+            <button class="btn btn-secondary ptz-move" data-dir="down_right">↘</button>
+          </div>
+          <div class="zoom-row">
+            <button class="btn btn-secondary ptz-zoom" data-action="out">− Oddal (Zoom Out)</button>
+            <button class="btn btn-secondary" id="btnPtzHome">⌂ Home</button>
+            <button class="btn btn-secondary ptz-zoom" data-action="in">+ Przybliż (Zoom In)</button>
+          </div>
+          <div class="slider-row">
+            <label>Prędkość Pan/Tilt: <strong id="ptzSpeedVal">8</strong></label>
+            <input type="range" id="ptzSpeed" min="1" max="20" value="8">
+          </div>
+          <div class="muted" id="ptzFeedback">Gotowy.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Presety kamery</h3>
+            <button class="btn btn-sm btn-secondary" id="btnAddPresetRow">+ Dodaj preset</button>
+          </div>
+          <p class="muted">Wywołuj zapisane kadry lub edytuj listę presetów i zapisz ją w konfiguracji.</p>
+          <div id="ptzPresetGrid" class="preset-manager"></div>
+          <div class="card-footer">
+            <button class="btn btn-primary" id="btnSavePresets">💾 Zapisz nazwy presetów</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONFIG -->
+    <section class="panel" id="tab-config">
+      <form id="configForm" class="config-form">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Kamera i strumień RTSP</h3>
+            <label class="field">
+              <span>Adres IP / host kamery</span>
+              <input type="text" name="camera_host" placeholder="192.168.1.100">
+            </label>
+            <label class="field">
+              <span>Adres RTSP kamery (Main Stream)</span>
+              <input type="text" name="camera_rtsp_url" placeholder="rtsp://192.168.1.100:554/live/av0">
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Transport RTSP</span>
+                <select name="rtsp_transport">
+                  <option value="tcp">TCP (zalecane)</option>
+                  <option value="udp">UDP</option>
+                </select>
+              </label>
+              <div class="field align-end">
+                <button type="button" class="btn btn-secondary" id="btnProbeRtsp">🔍 Testuj RTSP (ffprobe)</button>
+              </div>
+            </div>
+            <div id="probeResult" class="probe-box" hidden></div>
+          </div>
+
+          <div class="card">
+            <h3>Sterowanie VISCA PTZ</h3>
+            <div class="field-row">
+              <label class="field">
+                <span>Port VISCA</span>
+                <input type="number" name="camera_visca_port" min="1" max="65535">
+              </label>
+              <label class="field">
+                <span>Transport VISCA</span>
+                <select name="camera_visca_transport">
+                  <option value="udp">UDP</option>
+                  <option value="tcp">TCP</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>Ramkowanie VISCA over IP</span>
+              <select name="camera_visca_framing">
+                <option value="raw">Surowy VISCA (FEELWORLD / standard)</option>
+                <option value="sony_ip">Sony VISCA-over-IP (nagłówek 8 B)</option>
+              </select>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Preset startowy</span>
+                <input type="number" name="startup_preset" min="0" max="255">
+              </label>
+              <label class="field">
+                <span>Preset spoczynkowy (Idle)</span>
+                <input type="number" name="idle_preset" min="0" max="255">
+              </label>
+            </div>
+            <label class="checkbox-field">
+              <input type="checkbox" name="return_to_idle_preset">
+              <span>Wracaj do presetu spoczynkowego po zakończeniu transmisji</span>
+            </label>
+          </div>
+
+          <div class="card">
+            <h3>YouTube RTMPS i FFmpeg</h3>
+            <label class="field">
+              <span>Serwer YouTube RTMPS</span>
+              <input type="text" name="youtube_rtmps_url" placeholder="rtmps://a.rtmps.youtube.com/live2">
+            </label>
+            <label class="field">
+              <span>Klucz streamu YouTube <small id="streamKeyStatus" class="muted"></small></span>
+              <div class="input-with-btn">
+                <input type="password" name="youtube_stream_key" placeholder="Wpisz nowy klucz (zostaw puste aby zachować obecny)" autocomplete="off">
+                <button type="button" class="btn btn-sm btn-ghost" id="btnClearKey">Wyczyść</button>
+              </div>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Tryb wideo</span>
+                <select name="video_mode">
+                  <option value="copy">Stream copy (bez rekodowania — zalecane)</option>
+                  <option value="libx264">Transkodowanie libx264 (wyższe CPU)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Bitrate audio AAC</span>
+                <select name="audio_bitrate">
+                  <option value="96k">96 kbps</option>
+                  <option value="128k">128 kbps (zalecane)</option>
+                  <option value="160k">160 kbps</option>
+                  <option value="192k">192 kbps</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>Opóźnienie restartu FFmpeg (sekundy)</span>
+              <input type="number" name="stream_restart_seconds" min="2" max="300">
+            </label>
+          </div>
+
+          <div class="card">
+            <h3>System i Tryb Testowy</h3>
+            <label class="field">
+              <span>Strefa czasowa</span>
+              <input type="text" name="tz" placeholder="Europe/Warsaw">
+            </label>
+            <label class="checkbox-field highlight-box">
+              <input type="checkbox" name="dry_run">
+              <span>
+                <strong>Tryb symulacji (DRY-RUN)</strong><br>
+                <small class="muted">Pozwala testować harmonogram, START/STOP i PTZ na laptopie bez podłączonej kamery i bez wysyłania na YouTube.</small>
+              </span>
+            </label>
+            <div class="card-footer">
+              <button type="submit" class="btn btn-primary btn-lg">💾 Zapisz całą konfigurację</button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- LOGS -->
+    <section class="panel" id="tab-logs">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h3>Dziennik zdarzeń</h3>
+            <div class="row-actions">
+              <select id="logCategoryFilter">
+                <option value="">Wszystkie kategorie</option>
+                <option value="stream">stream</option>
+                <option value="scheduler">scheduler</option>
+                <option value="ptz">ptz</option>
+                <option value="control">control</option>
+                <option value="config">config</option>
+                <option value="diagnostics">diagnostics</option>
+                <option value="system">system</option>
+              </select>
+              <button class="btn btn-sm btn-ghost" id="btnClearLogs">Wyczyść</button>
+            </div>
+          </div>
+          <div id="fullLogs" class="log-list"></div>
+        </div>
+
+        <div class="card">
+          <h3>Wyjście diagnostyczne FFmpeg (stderr)</h3>
+          <pre id="ffmpegLogs" class="code-box">Brak logów FFmpeg.</pre>
+          <h3 style="margin-top:16px">Informacje o systemie</h3>
+          <div id="sysInfo" class="kv-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
