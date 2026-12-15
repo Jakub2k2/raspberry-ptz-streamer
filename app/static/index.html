@@ -247,10 +247,19 @@
           </div>
 
           <div class="card">
-            <h3>System i Tryb Testowy</h3>
+            <h3>System, Zasilanie i Tryb Testowy</h3>
             <label class="field">
               <span>Strefa czasowa</span>
               <input type="text" name="tz" placeholder="Europe/Warsaw">
+            </label>
+            <label class="field">
+              <span>Zapobieganie usypianiu laptopa (Keep-Awake)</span>
+              <select name="keep_awake_mode">
+                <option value="always">Zawsze aktywne, gdy działa panel (zalecane dla harmonogramu)</option>
+                <option value="streaming">Tylko podczas aktywnej transmisji LIVE</option>
+                <option value="off">Wyłączone (np. Raspberry Pi / serwer)</option>
+              </select>
+              <small class="muted">Blokuje uśpienie bezczynności (Windows / macOS / Linux). Na laptopie podłącz zasilacz i w opcjach zasilania ustaw akcję zamknięcia klapy na „Nic nie rób”.</small>
             </label>
             <label class="checkbox-field highlight-box">
               <input type="checkbox" name="dry_run">
@@ -281,6 +290,7 @@
                 <option value="ptz">ptz</option>
                 <option value="control">control</option>
                 <option value="config">config</option>
+                <option value="power">power</option>
                 <option value="diagnostics">diagnostics</option>
                 <option value="system">system</option>
               </select>

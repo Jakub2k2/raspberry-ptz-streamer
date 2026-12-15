@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config_store, ptz, scheduler as sched_mod, state, stream, youtube
+from . import config_store, power, ptz, scheduler as sched_mod, state, stream, youtube
 from .settings import settings
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -44,6 +44,7 @@ async def lifespan(_app: FastAPI):
         if bg_scheduler.running:
             bg_scheduler.shutdown(wait=False)
         stream.stop_stream(reason="zamknięcie aplikacji")
+        power.manager.disable()
 
 
 app = FastAPI(title="Raspberry PTZ Streamer", version="1.0.0", lifespan=lifespan)
@@ -154,6 +155,10 @@ def api_status():
             "last_successful_stream_at": st.get("last_successful_stream_at"),
         },
         "youtube": youtube.retention_status(),
+        "power": {
+            "mode": cfg.get("keep_awake_mode", "always"),
+            **power.manager.status(),
+        },
         "config_summary": {
             "dry_run": cfg.get("dry_run", False),
             "tz": cfg.get("tz"),
@@ -173,13 +178,19 @@ def api_status():
 @app.post("/api/stream/start")
 def api_stream_start():
     state.set_mode("manual_start", "przycisk START w panelu")
-    return {"mode": "manual_start", "stream": stream.start_stream(reason="ręczny START")}
+    st = stream.start_stream(reason="ręczny START")
+    cfg = config_store.get_config()
+    power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), True)
+    return {"mode": "manual_start", "stream": st}
 
 
 @app.post("/api/stream/stop")
 def api_stream_stop():
     state.set_mode("manual_stop", "przycisk STOP w panelu")
-    return {"mode": "manual_stop", "stream": stream.stop_stream(reason="ręczny STOP")}
+    st = stream.stop_stream(reason="ręczny STOP")
+    cfg = config_store.get_config()
+    power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), False)
+    return {"mode": "manual_stop", "stream": st}
 
 
 @app.post("/api/mode/auto")

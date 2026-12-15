@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config_store, main, ptz, scheduler, state, stream
+from app import config_store, main, power, ptz, scheduler, state, stream
 from app.settings import settings
 
 
@@ -17,6 +17,7 @@ def isolated_data_dir(tmp_path, monkeypatch):
     stream.stop_stream()
     yield
     stream.stop_stream()
+    power.manager.disable()
     scheduler.reset_runtime_markers()
 
 
@@ -204,3 +205,20 @@ def test_ptz_dry_run_and_sony_framing():
     assert ptz.move("up", 10, 10)["ok"] is True
     assert ptz.zoom("in", 4)["ok"] is True
     assert ptz.home()["ok"] is True
+
+
+def test_keep_awake_modes():
+    # "always" activates keep-awake even when stream is stopped
+    st_always = power.manager.reconcile("always", stream_desired=False)
+    assert st_always["active"] is True
+
+    # "streaming" disables when not streaming, enables when streaming
+    st_idle = power.manager.reconcile("streaming", stream_desired=False)
+    assert st_idle["active"] is False
+
+    st_live = power.manager.reconcile("streaming", stream_desired=True)
+    assert st_live["active"] is True
+
+    # "off" always disables
+    st_off = power.manager.reconcile("off", stream_desired=True)
+    assert st_off["active"] is False

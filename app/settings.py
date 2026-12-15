@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     audio_bitrate: str = "128k"
     rtsp_transport: str = "tcp"
     dry_run: bool = False
+    keep_awake_mode: str = "always"  # "always" | "streaming" | "off"
 
     ffmpeg_path: str = ""
     ffprobe_path: str = ""

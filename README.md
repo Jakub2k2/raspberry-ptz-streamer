@@ -18,18 +18,24 @@ Autonomiczny kontroler transmisji dla laptopa (v1 testowa) oraz Raspberry Pi i k
   - konfiguracja i harmonogram użytkownika zapisują się trwale w `./data/` (niezależnie od aktualizacji kodu)
   - retencja YouTube 24 h pozostaje fail-closed do czasu konfiguracji OAuth i testu end-to-end
 
-## Szybki start na laptopie (macOS / Linux) — bez Dockera
+## Szybki start na laptopie (macOS / Linux / Windows) — bez Dockera
 
+**macOS / Linux:**
 ```bash
 chmod +x scripts/run-local.sh
 ./scripts/run-local.sh
 ```
 
+**Windows:**
+Kliknij dwukrotnie `scripts\run-local.bat` (wymagany Python 3.11+ i `ffmpeg` w `PATH`).
+
 Następnie otwórz w przeglądarce: **http://127.0.0.1:8080**
 
 - Nie musisz tworzyć pliku `.env` — wszystko skonfigurujesz z zakładki **Konfiguracja** w panelu WWW.
+- **Ochrona przed usypianiem laptopa (Keep-Awake):** domyślnie włączona (`KEEP_AWAKE_MODE=always`) — używa natywnie `SetThreadExecutionState` (Windows), `caffeinate -i -s` (macOS) lub `systemd-inhibit` (Linux), dzięki czemu laptop nie uśnie ani podczas transmisji, ani czekając na harmonogram.
+  - **Ważne na laptopie:** podłącz zasilacz i (jeśli zamykasz klapę) ustaw w opcjach zasilania systemu akcję zamknięcia pokrywy na **„Nic nie rób”** (Windows) lub zostaw otwartą klapę / podłączony monitor (macOS).
 - Jeśli testujesz na laptopie bez podłączonej kamery, włącz opcję **Tryb symulacji (DRY-RUN)** w zakładce **Konfiguracja**.
-- Do prawdziwego streamingu wymagany jest `ffmpeg` (na macOS: `brew install ffmpeg`, na Linux: `sudo apt install ffmpeg`).
+- Do prawdziwego streamingu wymagany jest `ffmpeg` (macOS: `brew install ffmpeg`, Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`).
 
 ### Uruchomienie na laptopie w Dockerze (macOS / Windows)
 

@@ -137,9 +137,17 @@ async function refreshStatus() {
 
     // Watchdog card
     const w = s.watchdog;
+    const pw = s.power || {};
+    const pwLabel = pw.active
+      ? `AKTYWNA (${esc(pw.backend)})`
+      : pw.mode === "off"
+        ? "Wyłączona"
+        : pw.mode === "streaming"
+          ? "Czuwa (włączy się przy LIVE)"
+          : `Nieaktywna (${esc(pw.backend || "brak")})`;
     document.getElementById("dashWatchdog").innerHTML = [
+      kvRow("Blokada usypiania", pwLabel, pw.active ? "ok-text" : pw.mode === "off" ? "" : "warn-text"),
       kvRow("Uruchomienia (boot)", String(w.boot_count)),
-      kvRow("Ostatni start systemu", fmtIso(w.last_boot_at)),
       kvRow("Ostatni udany stream", fmtIso(w.last_successful_stream_at)),
       kvRow("Retencja YouTube 24h", s.youtube.deletion_enabled ? "Aktywna" : "Fail-closed (wyłączona)", "warn-text"),
     ].join("");
@@ -488,6 +496,7 @@ document.getElementById("configForm").addEventListener("submit", async (e) => {
     audio_bitrate: fd.get("audio_bitrate"),
     stream_restart_seconds: Number(fd.get("stream_restart_seconds")),
     tz: fd.get("tz"),
+    keep_awake_mode: fd.get("keep_awake_mode"),
     dry_run: e.target.elements.namedItem("dry_run").checked,
   };
   const newKey = String(fd.get("youtube_stream_key") || "").trim();

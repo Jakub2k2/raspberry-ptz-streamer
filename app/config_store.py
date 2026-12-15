@@ -57,6 +57,7 @@ def _default_config() -> dict[str, Any]:
         "audio_bitrate": settings.audio_bitrate,
         "rtsp_transport": settings.rtsp_transport,
         "dry_run": settings.dry_run,
+        "keep_awake_mode": settings.keep_awake_mode.lower(),
         "presets": list(DEFAULT_PRESETS),
     }
 
@@ -178,6 +179,12 @@ def validate_config_patch(patch: dict[str, Any], current: dict[str, Any]) -> dic
 
     if "dry_run" in patch:
         merged["dry_run"] = bool(patch["dry_run"])
+
+    if "keep_awake_mode" in patch:
+        kam = str(patch["keep_awake_mode"]).strip().lower()
+        if kam not in ("always", "streaming", "off"):
+            raise ValueError("keep_awake_mode musi być 'always', 'streaming' lub 'off'")
+        merged["keep_awake_mode"] = kam
 
     if "presets" in patch:
         presets_in = patch["presets"]

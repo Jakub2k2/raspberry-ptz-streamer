@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import config_store, ptz, state, stream
+from . import config_store, power, ptz, state, stream
 
 DAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 DAYS_PL = {
@@ -166,6 +166,11 @@ def tick(now_override: datetime | None = None) -> dict[str, Any]:
                     _safe_recall_preset(idle_p, "koniec transmisji -> preset spoczynkowy")
 
             _last_event_key = event_key
+
+        power.manager.reconcile(
+            str(cfg.get("keep_awake_mode", "always")),
+            stream.status()["desired"],
+        )
 
         return {
             "mode": mode,
