@@ -430,9 +430,9 @@ async function sendMove(direction) {
 
 document.querySelectorAll(".ptz-move").forEach((btn) => {
   const dir = btn.dataset.dir;
-  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); sendMove(dir); });
+  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); btn.setPointerCapture(e.pointerId); sendMove(dir); });
   btn.addEventListener("pointerup", () => sendMove("stop"));
-  btn.addEventListener("pointerleave", (e) => { if (e.buttons) sendMove("stop"); });
+  btn.addEventListener("pointercancel", () => sendMove("stop"));
 });
 
 document.getElementById("btnPtzStop").addEventListener("click", () => sendMove("stop"));
@@ -452,8 +452,9 @@ document.querySelectorAll(".ptz-zoom").forEach((btn) => {
       document.getElementById("ptzFeedback").textContent = r.description;
     } catch (e) { showToast(e.message, "error"); }
   };
-  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); sendZoom(act); });
+  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); btn.setPointerCapture(e.pointerId); sendZoom(act); });
   btn.addEventListener("pointerup", () => sendZoom("stop"));
+  btn.addEventListener("pointercancel", () => sendZoom("stop"));
 });
 
 function renderPresetManager() {
@@ -462,8 +463,8 @@ function renderPresetManager() {
     <div class="preset-row">
       <input type="number" min="0" max="255" value="${p.id}" onchange="currentPresets[${i}].id=Number(this.value)">
       <input type="text" value="${esc(p.name)}" onchange="currentPresets[${i}].name=this.value">
-      <button type="button" class="btn btn-sm btn-primary" onclick="recallPreset(${p.id})">Wywołaj</button>
-      <button type="button" class="btn btn-sm btn-secondary" onclick="saveCameraPreset(${p.id})">Zapisz kadr</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick="recallPreset(currentPresets[${i}].id)">Wywołaj</button>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="saveCameraPreset(currentPresets[${i}].id)">Zapisz kadr</button>
       <button type="button" class="btn btn-sm btn-ghost" onclick="currentPresets.splice(${i},1);renderPresetManager()">✕</button>
     </div>
   `).join("");
@@ -591,8 +592,11 @@ document.getElementById("btnDetectAudio").addEventListener("click", async () => 
     }
     box.innerHTML = `<div><strong>Wykryte wejścia audio (${esc(res.os)} / ${esc(res.driver)}):</strong> kliknij, aby wybrać</div>
       <div class="chip-list">${devs.map((d) =>
-        `<button type="button" class="btn btn-sm btn-secondary" onclick="selectAudioDevice(${JSON.stringify(d.id)})">${esc(d.name)} <small>(${esc(d.id)})</small></button>`
+        `<button type="button" class="btn btn-sm btn-secondary" data-audio-device="${esc(d.id)}">${esc(d.name)} <small>(${esc(d.id)})</small></button>`
       ).join("")}</div>`;
+    box.querySelectorAll("[data-audio-device]").forEach((button) => {
+      button.addEventListener("click", () => selectAudioDevice(button.dataset.audioDevice));
+    });
   } catch (err) {
     box.innerHTML = `<span class="err-text">Błąd: ${esc(err.message)}</span>`;
   }
@@ -683,13 +687,15 @@ document.getElementById("btnLogout").addEventListener("click", async () => {
 
 document.getElementById("btnProbeRtsp").addEventListener("click", async () => {
   const box = document.getElementById("probeResult");
-  const url = document.getElementById("configForm").elements.namedItem("camera_rtsp_url").value;
+  const form = document.getElementById("configForm");
+  const url = form.elements.namedItem("camera_rtsp_url").value;
+  const transport = form.elements.namedItem("rtsp_transport").value;
   box.hidden = false;
   box.innerHTML = "Testowanie strumienia RTSP (do 10 s)...";
   try {
     const res = await api("/api/diagnostics/probe-rtsp", {
       method: "POST",
-      body: JSON.stringify({ rtsp_url: url }),
+      body: JSON.stringify({ rtsp_url: url, rtsp_transport: transport }),
     });
     if (!res.ok) {
       box.innerHTML = `<span class="err-text">Błąd: ${esc(res.error)}</span>`;

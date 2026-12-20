@@ -100,6 +100,7 @@ class PtzZoomRequest(BaseModel):
 
 class ProbeRequest(BaseModel):
     rtsp_url: str | None = None
+    rtsp_transport: str | None = None
 
 
 def _check_tcp(host: str, port: int, timeout: float = 1.0) -> bool:
@@ -353,7 +354,8 @@ def api_ptz_zoom(req: PtzZoomRequest):
 @app.post("/api/diagnostics/probe-rtsp")
 def api_probe_rtsp(req: ProbeRequest | None = None):
     url = req.rtsp_url if req else None
-    result = stream.probe_rtsp(url)
+    transport = req.rtsp_transport if req else None
+    result = stream.probe_rtsp(url, transport)
     level = "info" if result.get("ok") else "warning"
     state.add_log(level, "diagnostics", f"Test RTSP ffprobe: {'OK' if result.get('ok') else result.get('error')}")
     return result

@@ -15,6 +15,7 @@ from . import config_store, state
 from .settings import settings
 
 _lock = threading.RLock()
+_lifecycle_lock = threading.RLock()
 _proc: subprocess.Popen[str] | None = None
 _supervisor_thread: threading.Thread | None = None
 _stop_event = threading.Event()
@@ -97,7 +98,8 @@ def list_audio_devices() -> dict[str, Any]:
             res = subprocess.run(
                 [ffmpeg_bin, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=6,
             )
             for line in (res.stderr or "").splitlines():
@@ -180,7 +182,7 @@ def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
         "-nostats",
     ]
     if rtsp_url.lower().startswith("rtsp://"):
-        cmd += ["-rtsp_transport", rtsp_transport, "-rw_timeout", "10000000"]
+        cmd += ["-rtsp_transport", rtsp_transport, "-timeout", "10000000"]
 
     cmd += ["-thread_queue_size", "512", "-i", rtsp_url]
 
@@ -202,12 +204,14 @@ def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
     return cmd
 
 
-def _drain_stderr(proc: subprocess.Popen[str]) -> None:
+def _drain_stderr(proc: subprocess.Popen[str], stream_key: str) -> None:
     if proc.stderr is None:
         return
     try:
         for raw_line in proc.stderr:
             line = raw_line.strip()
+            if stream_key:
+                line = line.replace(stream_key, "[KLUCZ UKRYTY]")
             if not line:
                 continue
             with _lock:
@@ -239,6 +243,8 @@ def _supervisor() -> None:
 
         if cfg.get("dry_run"):
             with _lock:
+                if _stop_event.is_set():
+                    break
                 _dry_running = True
                 _last_error = None
                 if _started_at is None:
@@ -273,13 +279,21 @@ def _supervisor() -> None:
 
         cmd = _build_command(ffmpeg_bin, cfg)
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
+            with _lock:
+                if _stop_event.is_set():
+                    break
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    bufsize=1,
+                )
+                _proc = proc
+                _started_at = state.utcnow()
+                _last_error = None
+                _stderr_lines.clear()
         except OSError as exc:
             err = f"Błąd uruchomienia FFmpeg: {exc}"
             with _lock:
@@ -290,13 +304,9 @@ def _supervisor() -> None:
 
         first_iteration = False
         launch_time = time.monotonic()
-        with _lock:
-            _proc = proc
-            _started_at = state.utcnow()
-            _last_error = None
-
         state.add_log("info", "stream", f"Uruchomiono FFmpeg (PID {proc.pid})")
-        stderr_thread = threading.Thread(target=_drain_stderr, args=(proc,), daemon=True)
+        stream_key = str(cfg.get("youtube_stream_key") or "").strip()
+        stderr_thread = threading.Thread(target=_drain_stderr, args=(proc, stream_key), daemon=True)
         stderr_thread.start()
 
         rc = proc.wait()
@@ -305,10 +315,9 @@ def _supervisor() -> None:
 
         with _lock:
             _proc = None
+            _started_at = None
             _last_exit_code = rc
-            if elapsed >= 15 and rc == 0:
-                state.update(last_successful_stream_at=state.utcnow())
-            elif elapsed >= 15:
+            if elapsed >= 15:
                 state.update(last_successful_stream_at=state.utcnow())
 
         if _stop_event.is_set():
@@ -332,49 +341,55 @@ def _supervisor() -> None:
 
 
 def start_stream(reason: str = "") -> dict[str, Any]:
-    global _should_run, _supervisor_thread
-    with _lock:
-        if _should_run and _supervisor_thread and _supervisor_thread.is_alive():
-            return status()
-        _should_run = True
-        _stop_event.clear()
-        _supervisor_thread = threading.Thread(target=_supervisor, name="ffmpeg-supervisor", daemon=True)
-        _supervisor_thread.start()
+    global _should_run, _supervisor_thread, _last_error
+    with _lifecycle_lock:
+        with _lock:
+            if _supervisor_thread and _supervisor_thread.is_alive():
+                if not _should_run:
+                    _last_error = "Poprzedni proces FFmpeg jeszcze się zatrzymuje"
+                return status()
+            _should_run = True
+            _stop_event.clear()
+            _supervisor_thread = threading.Thread(target=_supervisor, name="ffmpeg-supervisor", daemon=True)
+            _supervisor_thread.start()
 
-    state.update(last_stream_start_at=state.utcnow())
-    msg = "Żądanie uruchomienia transmisji"
-    if reason:
-        msg += f" ({reason})"
-    state.add_log("info", "stream", msg)
-    return status()
-
-
-def stop_stream(reason: str = "") -> dict[str, Any]:
-    global _should_run, _proc, _dry_running
-    with _lock:
-        was_desired = _should_run
-        _should_run = False
-        _dry_running = False
-        _stop_event.set()
-        proc = _proc
-        thread = _supervisor_thread
-
-    _terminate_proc(proc)
-    if thread and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=3.0)
-
-    if was_desired:
-        state.update(last_stream_stop_at=state.utcnow())
-        msg = "Zatrzymano transmisję"
+        state.update(last_stream_start_at=state.utcnow())
+        msg = "Żądanie uruchomienia transmisji"
         if reason:
             msg += f" ({reason})"
         state.add_log("info", "stream", msg)
-    return status()
+        return status()
+
+
+def stop_stream(reason: str = "") -> dict[str, Any]:
+    global _should_run, _dry_running
+    with _lifecycle_lock:
+        with _lock:
+            was_desired = _should_run
+            _should_run = False
+            _dry_running = False
+            _stop_event.set()
+            proc = _proc
+            thread = _supervisor_thread
+
+        _terminate_proc(proc)
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            # Audio discovery can take up to 6 seconds per call before FFmpeg is launched.
+            thread.join(timeout=15.0)
+
+        if was_desired:
+            state.update(last_stream_stop_at=state.utcnow())
+            msg = "Zatrzymano transmisję"
+            if reason:
+                msg += f" ({reason})"
+            state.add_log("info", "stream", msg)
+        return status()
 
 
 def restart_stream(reason: str = "restart") -> dict[str, Any]:
-    stop_stream(reason=reason)
-    return start_stream(reason=reason)
+    with _lifecycle_lock:
+        stop_stream(reason=reason)
+        return start_stream(reason=reason)
 
 
 def capture_snapshot(url: str | None = None) -> bytes:
@@ -391,8 +406,8 @@ def capture_snapshot(url: str | None = None) -> bytes:
     cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
     if target.lower().startswith("rtsp://"):
         rtsp_transport = str(cfg.get("rtsp_transport") or "tcp").lower()
-        cmd += ["-rtsp_transport", rtsp_transport, "-rw_timeout", "5000000"]
-    cmd += ["-i", target, "-frames:v", "1", "-q:v", "5", "-f", "image2", "-vcodec", "mjpeg", "pipe:1"]
+        cmd += ["-rtsp_transport", rtsp_transport, "-timeout", "5000000"]
+    cmd += ["-i", target, "-frames:v", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
 
     try:
         res = subprocess.run(cmd, capture_output=True, timeout=8)
@@ -428,7 +443,7 @@ def get_stderr_tail(limit: int = 80) -> list[str]:
         return list(_stderr_lines)[-limit:]
 
 
-def probe_rtsp(url: str | None = None) -> dict[str, Any]:
+def probe_rtsp(url: str | None = None, transport: str | None = None) -> dict[str, Any]:
     cfg = config_store.get_config()
     target = (url or str(cfg.get("camera_rtsp_url") or "")).strip()
     if not target or "REPLACE_WITH_CAMERA_PATH" in target:
@@ -440,8 +455,10 @@ def probe_rtsp(url: str | None = None) -> dict[str, Any]:
 
     cmd = [ffprobe_bin, "-v", "error", "-print_format", "json", "-show_streams"]
     if target.lower().startswith("rtsp://"):
-        rtsp_transport = str(cfg.get("rtsp_transport") or "tcp").lower()
-        cmd += ["-rtsp_transport", rtsp_transport, "-rw_timeout", "5000000"]
+        rtsp_transport = str(transport or cfg.get("rtsp_transport") or "tcp").lower()
+        if rtsp_transport not in ("tcp", "udp"):
+            return {"ok": False, "error": "Transport RTSP musi być TCP lub UDP"}
+        cmd += ["-rtsp_transport", rtsp_transport, "-timeout", "5000000"]
     cmd.append(target)
 
     try:
@@ -478,9 +495,12 @@ def probe_rtsp(url: str | None = None) -> dict[str, Any]:
                 "sample_rate": s.get("sample_rate"),
             }
 
+    if video_info is None:
+        return {"ok": False, "error": "Brak strumienia wideo w odpowiedzi RTSP"}
+
     return {
         "ok": True,
-        "has_video": video_info is not None,
+        "has_video": True,
         "has_audio": audio_info is not None,
         "video": video_info,
         "audio": audio_info,

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import threading
+from collections import deque
 from datetime import datetime
+from io import StringIO
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -207,7 +211,10 @@ def test_ptz_dry_run_and_sony_framing():
     assert ptz.home()["ok"] is True
 
 
-def test_keep_awake_modes():
+def test_keep_awake_modes(monkeypatch):
+    # Verify mode transitions independently of the host sleep inhibitor.
+    for method in ("_start_windows", "_start_macos", "_start_linux"):
+        monkeypatch.setattr(power.manager, method, lambda: (True, "test", ""))
     # "always" activates keep-awake even when stream is stopped
     st_always = power.manager.reconcile("always", stream_desired=False)
     assert st_always["active"] is True
@@ -241,6 +248,8 @@ def test_jack_audio_command_and_delay():
     assert "0.400" in cmd
     assert "-map" in cmd
     assert "1:a:0" in cmd
+    assert cmd[cmd.index("-timeout") + 1] == "10000000"
+    assert "-rw_timeout" not in cmd
 
 
 def test_manual_override_auto_expires():
@@ -286,3 +295,85 @@ def test_pin_auth_and_backup_export_import():
         imp = client.post("/api/backup/import", json=backup)
         assert imp.status_code == 200
         assert client.get("/api/config").json()["audio_delay_ms"] == 500
+
+
+def test_rtsp_snapshot_and_probe_use_rtsp_timeout(monkeypatch):
+    url = "rtsp://192.168.1.100:554/live/av0"
+    config_store.update_config({"camera_rtsp_url": url, "rtsp_transport": "tcp"})
+    monkeypatch.setattr(stream, "resolve_binary", lambda name, configured="": name)
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        if cmd[0] == "ffmpeg":
+            return SimpleNamespace(returncode=0, stdout=b"\xff\xd8test\xff\xd9", stderr=b"")
+        return SimpleNamespace(returncode=0, stdout='{"streams": [{"codec_type": "video", "codec_name": "h264"}]}', stderr="")
+
+    monkeypatch.setattr(stream.subprocess, "run", run)
+    assert stream.capture_snapshot().startswith(b"\xff\xd8")
+    with TestClient(main.app) as client:
+        response = client.post("/api/diagnostics/probe-rtsp", json={"rtsp_url": url, "rtsp_transport": "udp"})
+        assert response.json()["ok"] is True
+    assert commands[0][commands[0].index("-rtsp_transport") + 1] == "tcp"
+    assert commands[1][commands[1].index("-rtsp_transport") + 1] == "udp"
+    for cmd in commands:
+        assert cmd[cmd.index("-timeout") + 1] == "5000000"
+        assert "-rw_timeout" not in cmd
+
+
+def test_probe_requires_video(monkeypatch):
+    monkeypatch.setattr(stream, "resolve_binary", lambda name, configured="": name)
+    monkeypatch.setattr(stream.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout='{"streams": [{"codec_type": "audio"}]}', stderr=""
+    ))
+    result = stream.probe_rtsp("rtsp://camera/live/av0")
+    assert result["ok"] is False
+    assert "wideo" in result["error"]
+
+
+def test_stop_during_stream_validation_prevents_late_launch(monkeypatch):
+    config_store.update_config({"dry_run": False})
+    validating = threading.Event()
+    launched = threading.Event()
+
+    def validate(cfg):
+        validating.set()
+        assert stream._stop_event.wait(5)
+        return None
+
+    def popen(*args, **kwargs):
+        launched.set()
+        raise OSError("Should not launch after STOP")
+
+    monkeypatch.setattr(stream, "_validate_stream_config", validate)
+    monkeypatch.setattr(stream, "_build_command", lambda *args: ["ffmpeg"])
+    monkeypatch.setattr(stream, "resolve_binary", lambda *args: "ffmpeg")
+    monkeypatch.setattr(stream.subprocess, "Popen", popen)
+    stream.start_stream()
+    assert validating.wait(2)
+    result = stream.stop_stream()
+    assert not result["desired"]
+    assert not result["running"]
+    assert not launched.is_set()
+
+
+def test_ffmpeg_logs_mask_youtube_key(monkeypatch):
+    monkeypatch.setattr(stream, "_stderr_lines", deque(maxlen=150))
+    proc = SimpleNamespace(stderr=StringIO("Error opening output rtmps://server/live2/secret-key\n"))
+    stream._drain_stderr(proc, "secret-key")
+    logs = stream.get_stderr_tail()
+    assert "secret-key" not in logs[0]
+    assert "[KLUCZ UKRYTY]" in logs[0]
+
+
+def test_windows_audio_detection_preserves_device_name(monkeypatch):
+    monkeypatch.setattr(stream.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(stream, "resolve_binary", lambda *args: "ffmpeg")
+    name = "Wejście liniowe (Realtek Audio)"
+
+    def run(cmd, **kwargs):
+        assert kwargs["encoding"] == "utf-8"
+        return SimpleNamespace(stderr=f'[dshow @ 123] "{name}" (audio)')
+
+    monkeypatch.setattr(stream.subprocess, "run", run)
+    assert stream.list_audio_devices()["devices"] == [{"id": name, "name": name}]
