@@ -18,7 +18,7 @@ DAYS_PL = {
     "sun": "Niedziela",
 }
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _last_event_key: tuple[str, str | None] | None = None
 _last_cue_key: tuple[str, str, int, int] | None = None
 _last_tick_at: str | None = None
@@ -222,3 +222,28 @@ def reset_runtime_markers() -> None:
         _last_event_key = None
         _last_cue_key = None
         _last_tick_at = None
+
+
+def select_manual_mode(mode: str, reason: str) -> dict[str, Any]:
+    """Serialize manual START/STOP with schedule reconciliation so STOP wins stale ticks."""
+    with _lock:
+        cfg = config_store.get_config()
+        timeout_min = int(cfg.get("manual_override_timeout_minutes") or 0)
+        state.set_mode(mode, reason, timeout_minutes=timeout_min)
+        desired = mode == "manual_start"
+        result = stream.start_stream(reason="ręczny START") if desired else stream.stop_stream(reason="ręczny STOP")
+        power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), desired)
+        return result
+
+
+def return_to_auto() -> dict[str, Any]:
+    with _lock:
+        state.set_mode("auto", "powrót do harmonogramu")
+        return tick()
+
+
+def restart_active_stream() -> dict[str, Any] | None:
+    with _lock:
+        if not stream.status()["desired"]:
+            return None
+        return stream.restart_stream(reason="ręczny restart z panelu")

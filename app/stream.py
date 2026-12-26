@@ -27,6 +27,11 @@ _restart_count = 0
 _last_exit_code: int | None = None
 _last_error: str | None = None
 _stderr_lines: collections.deque[str] = collections.deque(maxlen=150)
+_last_failed_stderr: list[str] = []
+_last_progress_at: float | None = None
+_last_media_us = 0
+# Bound launch and stalls even when FFmpeg itself fails to return from a socket/device.
+PROGRESS_TIMEOUT_SECONDS = 60.0
 
 
 def resolve_binary(name: str, configured: str = "") -> str | None:
@@ -47,23 +52,17 @@ def _validate_stream_config(cfg: dict[str, Any]) -> str | None:
     rtsp = str(cfg.get("camera_rtsp_url") or "").strip()
     rtmps = str(cfg.get("youtube_rtmps_url") or "").strip()
     key = str(cfg.get("youtube_stream_key") or "").strip()
-    audio_source = str(cfg.get("audio_source") or "jack").lower()
-    audio_device = str(cfg.get("audio_device") or "").strip()
-    if not rtsp or "REPLACE_WITH_CAMERA_PATH" in rtsp:
-        return "Brak skonfigurowanego adresu RTSP kamery (camera_rtsp_url)"
-    if not rtmps:
-        return "Brak adresu YouTube RTMPS (youtube_rtmps_url)"
+    if not rtsp.lower().startswith("rtsp://") or "REPLACE_WITH_CAMERA_PATH" in rtsp:
+        return "Brak poprawnego adresu RTSP kamery (camera_rtsp_url)"
+    if not rtmps.lower().startswith(("rtmp://", "rtmps://")):
+        return "Brak poprawnego adresu YouTube RTMP/RTMPS (youtube_rtmps_url)"
     if not key or key == "REPLACE_ME":
         return "Brak klucza streamu YouTube (youtube_stream_key)"
-    if audio_source == "jack" and platform.system().lower() == "windows" and not audio_device:
-        devices = list_audio_devices().get("devices") or []
-        if not devices:
-            return "Wybrano audio przez jack (Windows), ale nie podano nazwy urządzenia audio — kliknij 'Wykryj urządzenia audio' w Konfiguracji"
     return None
 
 
 def list_audio_devices() -> dict[str, Any]:
-    """Discover local audio input devices (3.5mm jack / Line-In / Microphone) for FFmpeg."""
+    """Discover local audio input devices (USB interface, jack, microphone) for FFmpeg."""
     ffmpeg_bin = resolve_binary("ffmpeg", settings.ffmpeg_path)
     sys_name = platform.system().lower()
     devices: list[dict[str, str]] = []
@@ -102,13 +101,37 @@ def list_audio_devices() -> dict[str, Any]:
                 errors="replace",
                 timeout=6,
             )
+            # New DirectShow releases list media types; older ones group audio devices.
+            audio_section = False
             for line in (res.stderr or "").splitlines():
-                if "(audio)" in line:
-                    m = re.search(r'"([^"]+)"', line)
-                    if m:
-                        name = m.group(1).strip()
-                        devices.append({"id": name, "name": name})
-            return {"ok": True, "os": "Windows", "driver": "dshow", "devices": devices}
+                if "DirectShow audio devices" in line:
+                    audio_section = True
+                    continue
+                if "DirectShow video devices" in line:
+                    audio_section = False
+                    continue
+                alt = re.search(r'Alternative name "([^"]+)"', line)
+                if alt:
+                    if devices and devices[-1].get("alternative") == "":
+                        devices[-1]["alternative"] = alt.group(1)
+                    continue
+                m = re.search(r'"([^"]+)"(?:\s*\(([^)]*)\))?', line)
+                if m and ("audio" in (m.group(2) or "").lower() or (audio_section and not m.group(2))):
+                    name = m.group(1).strip()
+                    devices.append({"id": name, "name": name, "alternative": ""})
+                elif devices and devices[-1].get("alternative") == "":
+                    # Do not associate a following video device's alternative name.
+                    devices[-1]["alternative"] = None
+            counts = collections.Counter(d["name"] for d in devices)
+            result = []
+            for d in devices:
+                alternative = d.pop("alternative", None)
+                if counts[d["name"]] > 1:
+                    if not alternative:
+                        continue  # ambiguous friendly name: do not silently select wrong input
+                    d["id"] = alternative
+                result.append(d)
+            return {"ok": True, "os": "Windows", "driver": "dshow", "devices": result}
         except Exception as exc:
             return {"ok": False, "os": "Windows", "devices": [], "error": str(exc)}
 
@@ -146,14 +169,18 @@ def _jack_audio_input_args(cfg: dict[str, Any]) -> list[str]:
     sys_name = platform.system().lower()
     device = str(cfg.get("audio_device") or "").strip()
     delay_ms = int(cfg.get("audio_delay_ms") or 0)
-    args: list[str] = ["-thread_queue_size", "512"]
+    # Input-side -thread_queue_size was removed upstream in September 2026.
+    # Do not pass it on any input (RTSP or local audio).
+    args: list[str] = []
     if delay_ms != 0:
         args += ["-itsoffset", f"{delay_ms / 1000.0:.3f}"]
 
     if sys_name == "windows":
         if not device:
             detected = list_audio_devices().get("devices") or []
-            device = detected[0]["id"] if detected else "Microphone"
+            if len(detected) != 1:
+                raise ValueError("Wybierz konkretne wejście audio USB/Jack w Konfiguracji → Wykryj (brak jednoznacznego urządzenia)")
+            device = detected[0]["id"]
         return args + ["-f", "dshow", "-i", f"audio={device}"]
 
     if sys_name == "darwin":
@@ -166,13 +193,13 @@ def _jack_audio_input_args(cfg: dict[str, Any]) -> list[str]:
     return args + ["-f", "pulse", "-i", device or "default"]
 
 
-def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
+def _build_command(ffmpeg_bin: str, cfg: dict[str, Any], *, output_override: str | None = None, duration: int | None = None) -> list[str]:
     rtsp_url = str(cfg["camera_rtsp_url"]).strip()
     rtsp_transport = str(cfg.get("rtsp_transport") or "tcp").lower()
     video_mode = str(cfg.get("video_mode") or "copy").lower()
     audio_source = str(cfg.get("audio_source") or "jack").lower()
     audio_bitrate = str(cfg.get("audio_bitrate") or "128k")
-    output = f"{str(cfg['youtube_rtmps_url']).rstrip('/')}/{str(cfg['youtube_stream_key']).strip()}"
+    output = output_override if output_override is not None else f"{str(cfg['youtube_rtmps_url']).rstrip('/')}/{str(cfg['youtube_stream_key']).strip()}"
 
     cmd = [
         ffmpeg_bin,
@@ -180,20 +207,30 @@ def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
         "-loglevel",
         "warning",
         "-nostats",
+        "-nostdin",
+        "-progress", "pipe:1",
     ]
     if rtsp_url.lower().startswith("rtsp://"):
         cmd += ["-rtsp_transport", rtsp_transport, "-timeout", "10000000"]
 
-    cmd += ["-thread_queue_size", "512", "-i", rtsp_url]
+    cmd += ["-i", rtsp_url]
 
     if audio_source == "jack":
         cmd += _jack_audio_input_args(cfg)
         cmd += ["-map", "0:v:0", "-map", "1:a:0"]
     elif audio_source == "silent":
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+        cmd += ["-re", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
         cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    elif audio_source == "rtsp":
+        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
     else:
-        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+        raise ValueError("Nieznane źródło audio: wybierz USB/Jack, RTSP lub ciszę")
+
+    # An external audio source must not keep broadcasting after the camera ends.
+    if audio_source in ("jack", "silent"):
+        cmd += ["-shortest"]
+    if duration is not None:
+        cmd += ["-t", str(duration), "-y"]
 
     if video_mode == "libx264":
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "60"]
@@ -204,20 +241,65 @@ def _build_command(ffmpeg_bin: str, cfg: dict[str, Any]) -> list[str]:
     return cmd
 
 
+def _redact(text: str, stream_key: str = "") -> str:
+    if stream_key:
+        text = text.replace(stream_key, "[KLUCZ UKRYTY]")
+    return re.sub(r"((?:rtsp|rtsps|rtmp|rtmps)://)[^/\s@]+@", r"\1[LOGOWANIE UKRYTE]@", text, flags=re.I)
+
+
+def _error_detail(lines: list[str]) -> str:
+    # Keep the actual failing option/device/URL, not just the final generic summary.
+    cleaned = [line.split("] ", 1)[-1] if line.startswith("[20") else line for line in lines]
+    meaningful = [line for line in cleaned if not line.startswith(("Error opening input files:", "Error opening output files:"))]
+    return " | ".join((meaningful or cleaned)[-3:])[:1200]
+
+
+def _signed_exit_code(code: int) -> int:
+    return code - 2**32 if 2**31 <= code < 2**32 else code
+
+
 def _drain_stderr(proc: subprocess.Popen[str], stream_key: str) -> None:
     if proc.stderr is None:
         return
     try:
         for raw_line in proc.stderr:
-            line = raw_line.strip()
-            if stream_key:
-                line = line.replace(stream_key, "[KLUCZ UKRYTY]")
+            line = _redact(raw_line.strip(), stream_key)
             if not line:
                 continue
             with _lock:
                 _stderr_lines.append(f"[{state.utcnow()}] {line}")
     except Exception:
         pass
+
+
+def _drain_progress(proc: subprocess.Popen[str]) -> None:
+    """Record actual advancing output timestamps (not merely a live process)."""
+    global _last_progress_at, _last_media_us, _last_error
+    if proc.stdout is None:
+        return
+    for line in proc.stdout:
+        key, sep, value = line.strip().partition("=")
+        if not sep or key != "out_time_us":
+            continue
+        try:
+            media_us = int(value)
+        except ValueError:
+            continue
+        with _lock:
+            if _proc is not proc or _stop_event.is_set() or media_us <= _last_media_us:
+                continue
+            first = _last_progress_at is None
+            _last_progress_at = time.monotonic()
+            _last_media_us = media_us
+            if first:
+                _last_error = None
+        if first:
+            try:
+                state.update(last_successful_stream_at=state.utcnow())
+                state.add_log("info", "stream", "FFmpeg wysyła dane (postęp wyjścia potwierdzony; status publiczny sprawdź w YouTube Studio)")
+            except OSError:
+                # A failed disk write must not stop pipe draining and stall FFmpeg.
+                pass
 
 
 def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
@@ -236,6 +318,7 @@ def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
 
 def _supervisor() -> None:
     global _proc, _started_at, _restart_count, _last_exit_code, _last_error, _dry_running
+    global _last_progress_at, _last_media_us, _last_failed_stderr
     first_iteration = True
     while not _stop_event.is_set():
         cfg = config_store.get_config()
@@ -249,7 +332,6 @@ def _supervisor() -> None:
                 _last_error = None
                 if _started_at is None:
                     _started_at = state.utcnow()
-            state.update(last_successful_stream_at=state.utcnow())
             _stop_event.wait(timeout=2.0)
             continue
 
@@ -277,22 +359,33 @@ def _supervisor() -> None:
             _stop_event.wait(timeout=restart_delay)
             continue
 
-        cmd = _build_command(ffmpeg_bin, cfg)
+        try:
+            cmd = _build_command(ffmpeg_bin, cfg)
+        except (ValueError, KeyError) as exc:
+            err = f"Błąd konfiguracji FFmpeg: {exc}"
+            with _lock:
+                changed = _last_error != err
+                _last_error = err
+            if changed:
+                state.add_log("warning", "stream", err)
+            _stop_event.wait(timeout=restart_delay)
+            continue
         try:
             with _lock:
                 if _stop_event.is_set():
                     break
                 proc = subprocess.Popen(
                     cmd,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
+                    encoding="utf-8",
                     errors="replace",
                     bufsize=1,
                 )
                 _proc = proc
                 _started_at = state.utcnow()
-                _last_error = None
+                _last_progress_at = None
+                _last_media_us = 0
                 _stderr_lines.clear()
         except OSError as exc:
             err = f"Błąd uruchomienia FFmpeg: {exc}"
@@ -309,29 +402,44 @@ def _supervisor() -> None:
         stderr_thread = threading.Thread(target=_drain_stderr, args=(proc, stream_key), daemon=True)
         stderr_thread.start()
 
+        progress_thread = threading.Thread(target=_drain_progress, args=(proc,), daemon=True)
+        progress_thread.start()
+        watchdog_error = ""
+        while proc.poll() is None:
+            if _stop_event.wait(timeout=0.5):
+                _terminate_proc(proc)
+                break
+            with _lock:
+                last_activity = _last_progress_at if _last_progress_at is not None else launch_time
+            if time.monotonic() - last_activity >= PROGRESS_TIMEOUT_SECONDS:
+                watchdog_error = f"Brak postępu wyjścia FFmpeg przez {int(PROGRESS_TIMEOUT_SECONDS)} s (watchdog)"
+                _terminate_proc(proc)
+                break
         rc = proc.wait()
         stderr_thread.join(timeout=1.0)
+        progress_thread.join(timeout=1.0)
         elapsed = time.monotonic() - launch_time
 
         with _lock:
             _proc = None
             _started_at = None
-            _last_exit_code = rc
-            if elapsed >= 15:
-                state.update(last_successful_stream_at=state.utcnow())
+            _last_exit_code = _signed_exit_code(rc)
+            _last_progress_at = None
+            _last_media_us = 0
 
         if _stop_event.is_set():
             break
 
         with _lock:
             _restart_count += 1
-            tail = _stderr_lines[-1] if _stderr_lines else ""
-            _last_error = f"FFmpeg zakończył się kodem {rc}" + (f" ({tail})" if tail else "")
+            _last_failed_stderr = list(_stderr_lines)
+            detail = watchdog_error or _error_detail(_last_failed_stderr)
+            _last_error = f"FFmpeg zakończył się kodem {_signed_exit_code(rc)}" + (f" ({detail})" if detail else "")
 
         state.add_log(
             "warning",
             "stream",
-            f"FFmpeg zatrzymany (kod={rc}, czas={elapsed:.1f}s). Restart za {restart_delay}s.",
+            f"{_last_error} (czas={elapsed:.1f}s). Restart za {restart_delay}s.",
         )
         _stop_event.wait(timeout=restart_delay)
 
@@ -416,15 +524,19 @@ def capture_snapshot(url: str | None = None) -> bytes:
 
     if res.returncode != 0 or not res.stdout:
         err = (res.stderr.decode("utf-8", errors="ignore") or f"Kod błędu {res.returncode}").strip()
-        raise RuntimeError(f"Nie udało się pobrać klatki: {err}")
+        raise RuntimeError(f"Nie udało się pobrać klatki: {_redact(err)}")
     return res.stdout
 
 
 def status() -> dict[str, Any]:
     with _lock:
         proc_running = bool(_proc and _proc.poll() is None)
-        running = proc_running or _dry_running
+        running = (proc_running and _last_progress_at is not None) or _dry_running
+        phase = "simulation" if _dry_running else "streaming" if running else "starting" if proc_running else "retrying" if _should_run and _last_error else "starting" if _should_run else "stopped"
         return {
+            "phase": phase,
+            "process_running": proc_running,
+            "output_seconds": _last_media_us / 1_000_000,
             "desired": _should_run,
             "running": running,
             "dry_run_active": _dry_running,
@@ -440,7 +552,7 @@ def status() -> dict[str, Any]:
 
 def get_stderr_tail(limit: int = 80) -> list[str]:
     with _lock:
-        return list(_stderr_lines)[-limit:]
+        return (list(_stderr_lines) or _last_failed_stderr)[-limit:]
 
 
 def probe_rtsp(url: str | None = None, transport: str | None = None) -> dict[str, Any]:
@@ -462,14 +574,14 @@ def probe_rtsp(url: str | None = None, transport: str | None = None) -> dict[str
     cmd.append(target)
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "Timeout połączenia RTSP (10 s)"}
     except OSError as exc:
         return {"ok": False, "error": f"Błąd uruchomienia ffprobe: {exc}"}
 
     if res.returncode != 0:
-        return {"ok": False, "error": (res.stderr or f"ffprobe zwrócił kod {res.returncode}").strip()}
+        return {"ok": False, "error": _redact((res.stderr or f"ffprobe zwrócił kod {res.returncode}").strip())}
 
     try:
         parsed = json.loads(res.stdout or "{}")
@@ -505,3 +617,29 @@ def probe_rtsp(url: str | None = None, transport: str | None = None) -> dict[str
         "video": video_info,
         "audio": audio_info,
     }
+
+
+def probe_pipeline() -> dict[str, Any]:
+    """Run the actual FLV encoder/muxer for 5 seconds to the OS null device."""
+    current = status()
+    if current["desired"] or current["process_running"]:
+        return {"ok": False, "error": "Najpierw zatrzymaj transmisję, aby test nie konkurował o kamerę lub audio"}
+    cfg = config_store.get_config()
+    rtsp = str(cfg.get("camera_rtsp_url") or "").strip()
+    if not rtsp.lower().startswith("rtsp://") or "REPLACE_WITH_CAMERA_PATH" in rtsp:
+        return {"ok": False, "error": "Zapisz poprawny adres RTSP w Konfiguracji"}
+    ffmpeg_bin = resolve_binary("ffmpeg", settings.ffmpeg_path)
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "Nie znaleziono FFmpeg"}
+    try:
+        cmd = _build_command(ffmpeg_bin, cfg, output_override=os.devnull, duration=5)
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Test FFmpeg przekroczył 30 s; sprawdź kamerę i wybrane wejście audio"}
+    except (OSError, ValueError, KeyError) as exc:
+        return {"ok": False, "error": _redact(str(exc), str(cfg.get("youtube_stream_key") or ""))}
+    stderr = _redact(res.stderr or "", str(cfg.get("youtube_stream_key") or ""))
+    seconds = max((int(v) for v in re.findall(r"^out_time_us=(-?\d+)$", res.stdout or "", re.M)), default=0) / 1_000_000
+    if res.returncode or seconds < 1:
+        return {"ok": False, "error": _error_detail(stderr.splitlines()) or f"Brak danych wyjściowych FFmpeg (kod {_signed_exit_code(res.returncode)})", "output_seconds": seconds}
+    return {"ok": True, "output_seconds": seconds, "audio_source": cfg.get("audio_source", "jack")}

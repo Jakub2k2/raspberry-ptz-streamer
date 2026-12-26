@@ -377,3 +377,188 @@ def test_windows_audio_detection_preserves_device_name(monkeypatch):
 
     monkeypatch.setattr(stream.subprocess, "run", run)
     assert stream.list_audio_devices()["devices"] == [{"id": name, "name": name}]
+
+
+@pytest.mark.parametrize("source", ["rtsp", "jack", "silent"])
+@pytest.mark.parametrize("platform_name", ["Windows", "Darwin", "Linux"])
+def test_no_removed_input_queue_option(source, platform_name, monkeypatch):
+    monkeypatch.setattr(stream.platform, "system", lambda: platform_name)
+    cfg = {**config_store.get_config(), "camera_rtsp_url": "rtsp://camera/live/av0",
+           "audio_source": source, "audio_device": "USB Audio (Line In)", "youtube_stream_key": "fake"}
+    cmd = stream._build_command("ffmpeg", cfg)
+    assert "-thread_queue_size" not in cmd
+    assert cmd[cmd.index("-i") + 1] == cfg["camera_rtsp_url"]
+    assert cmd[cmd.index("-progress") + 1] == "pipe:1"
+    if source == "jack" and platform_name == "Windows":
+        assert "audio=USB Audio (Line In)" in cmd
+    assert cmd[-2:] == ["flv", cfg["youtube_rtmps_url"] + "/fake"]
+
+
+def test_windows_ambiguous_audio_must_be_selected(monkeypatch):
+    monkeypatch.setattr(stream.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(stream, "list_audio_devices", lambda: {"devices": [
+        {"id": "Laptop microphone"}, {"id": "USB Audio"},
+    ]})
+    with pytest.raises(ValueError, match="Wybierz konkretne"):
+        stream._jack_audio_input_args({"audio_device": ""})
+    assert stream._jack_audio_input_args({"audio_device": "USB Audio"})[-1] == "audio=USB Audio"
+
+
+def test_windows_duplicate_audio_use_distinct_alternative_ids(monkeypatch):
+    monkeypatch.setattr(stream.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(stream, "resolve_binary", lambda *args: "ffmpeg")
+    stderr = '''[dshow @ 1] "USB Audio" (audio)
+[dshow @ 1]   Alternative name "@device_1"
+[dshow @ 1] "USB Audio" (audio)
+[dshow @ 1]   Alternative name "@device_2"
+[dshow @ 1] "Camera" (video)
+[dshow @ 1]   Alternative name "@video"
+'''
+    monkeypatch.setattr(stream.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stderr=stderr))
+    assert stream.list_audio_devices()["devices"] == [
+        {"id": "@device_1", "name": "USB Audio"}, {"id": "@device_2", "name": "USB Audio"},
+    ]
+
+
+def test_progress_defines_live(monkeypatch):
+    proc = SimpleNamespace(stdout=StringIO("out_time_us=N/A\nout_time_us=0\nout_time_us=1000000\nout_time_us=1000000\nout_time_us=2000000\n"),
+                           pid=123, poll=lambda: None)
+    # Reset runtime state explicitly; no actual process/network needed.
+    monkeypatch.setattr(stream, "_proc", proc)
+    monkeypatch.setattr(stream, "_last_progress_at", None)
+    monkeypatch.setattr(stream, "_last_media_us", 0)
+    monkeypatch.setattr(stream, "_stop_event", threading.Event())
+    monkeypatch.setattr(stream, "_last_error", "old error")
+    assert stream.status()["phase"] == "starting"
+    assert not stream.status()["running"]
+    stream._drain_progress(proc)
+    assert stream.status()["phase"] == "streaming"
+    assert stream.status()["running"]
+    assert stream.status()["output_seconds"] == 2
+    assert state.load()["last_successful_stream_at"]
+    assert stream.status()["last_error"] is None
+    monkeypatch.setattr(stream, "_proc", None)
+
+
+def test_diagnostics_show_actual_failure_and_mask_credentials():
+    raw = "Option thread_queue_size cannot be applied to input url rtsp://user:pass@camera/live"
+    redacted = stream._redact(raw)
+    assert "pass@" not in redacted and "user:" not in redacted
+    assert "thread_queue_size" in stream._error_detail([redacted, "Error opening input files: Invalid argument"])
+    assert stream._signed_exit_code(4294967274) == -22
+
+
+def test_pipeline_probe_uses_same_saved_arguments_without_youtube(monkeypatch):
+    config_store.update_config({"camera_rtsp_url": "rtsp://camera/live/av0", "audio_source": "rtsp", "youtube_stream_key": "protected"})
+    monkeypatch.setattr(stream, "resolve_binary", lambda *args: "ffmpeg")
+    def run(cmd, **kwargs):
+        import os
+        assert cmd[-1] == os.devnull
+        assert not any("protected" in a or "rtmps://" in a for a in cmd)
+        assert cmd[cmd.index("-t") + 1] == "5"
+        assert "-thread_queue_size" not in cmd
+        return SimpleNamespace(returncode=0, stdout="out_time_us=5000000\nprogress=end\n", stderr="")
+    monkeypatch.setattr(stream.subprocess, "run", run)
+    with TestClient(main.app) as client:
+        assert client.post("/api/diagnostics/test-pipeline").json()["output_seconds"] == 5
+
+
+def test_real_ffmpeg_build_command_flv_smoke(tmp_path):
+    # No music, network, camera, or YouTube: generate a local visual test pattern + silence.
+    import shutil
+    import subprocess
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg not installed")
+    video = tmp_path / "sample.mp4"
+    fixture = subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+                              "-f", "lavfi", "-i", "anullsrc", "-t", "2", "-c:v", "libx264", "-c:a", "aac", "-y", str(video)],
+                             capture_output=True, timeout=20)
+    assert fixture.returncode == 0, fixture.stderr.decode(errors="replace")
+    for audio in ("rtsp", "silent"):
+        cfg = {**config_store.get_config(), "camera_rtsp_url": str(video), "audio_source": audio}
+        target = tmp_path / f"{audio}.flv"
+        cmd = stream._build_command(ffmpeg, cfg, output_override=str(target), duration=2)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert target.stat().st_size > 1000
+        assert "progress=end" in result.stdout
+
+
+def test_dry_run_does_not_record_real_output():
+    config_store.update_config({"dry_run": True})
+    import time
+    stream.start_stream()
+    try:
+        deadline = time.monotonic() + 2
+        while not stream.status()["dry_run_active"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stream.status()["dry_run_active"]
+        assert state.load()["last_successful_stream_at"] is None
+    finally:
+        stream.stop_stream()
+
+
+def test_stalled_ffmpeg_restarts_and_does_not_record_success(monkeypatch):
+    import time
+    config_store.update_config({"camera_rtsp_url": "rtsp://camera/live/av0", "youtube_stream_key": "fake", "audio_source": "rtsp"})
+    monkeypatch.setattr(stream, "resolve_binary", lambda *args: "ffmpeg")
+    monkeypatch.setattr(stream, "PROGRESS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(stream, "_last_error", None)
+    monkeypatch.setattr(stream, "_restart_count", 0)
+    class Stalled:
+        pid = 123
+        stdout = StringIO("")
+        stderr = StringIO("")
+        rc = None
+        def poll(self): return self.rc
+        def terminate(self): self.rc = -15
+        def wait(self, timeout=None): return self.rc
+    proc = Stalled()
+    monkeypatch.setattr(stream.subprocess, "Popen", lambda *args, **kwargs: proc)
+    stream.start_stream()
+    try:
+        deadline = time.monotonic() + 3
+        while stream.status()["restart_count"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert proc.poll() == -15
+        assert stream.status()["restart_count"] == 1
+        assert "watchdog" in stream.status()["last_error"]
+        assert stream.status()["phase"] == "retrying"
+        assert state.load()["last_successful_stream_at"] is None
+    finally:
+        stream.stop_stream()
+
+
+def test_restart_does_not_override_manual_stop():
+    config_store.update_config({"dry_run": True})
+    with TestClient(main.app) as client:
+        assert client.post("/api/stream/stop").status_code == 200
+        assert client.post("/api/stream/restart").status_code == 409
+        assert not stream.status()["desired"]
+        assert state.load()["mode"] == "manual_stop"
+        assert client.post("/api/stream/start").status_code == 200
+        assert client.post("/api/stream/restart").status_code == 200
+        assert stream.status()["desired"]
+
+
+def test_manual_stop_serialized_with_active_schedule_tick(monkeypatch):
+    config_store.update_config({"dry_run": True})
+    config_store.save_schedule({"events": [{"name": "Wed", "weekday": "wed", "start": "18:00", "end": "19:00", "preset": 1, "enabled": True}]})
+    entered = threading.Event()
+    continue_tick = threading.Event()
+    def blocking_ptz(*args):
+        entered.set()
+        assert continue_tick.wait(2)
+    monkeypatch.setattr(scheduler, "_safe_recall_preset", blocking_ptz)
+    tick = threading.Thread(target=scheduler.tick, kwargs={"now_override": datetime(2026, 12, 16, 18, 30, tzinfo=ZoneInfo("Europe/Warsaw"))})
+    tick.start()
+    assert entered.wait(1)
+    stop = threading.Thread(target=scheduler.select_manual_mode, args=("manual_stop", "test"))
+    stop.start()
+    continue_tick.set()
+    tick.join(3)
+    stop.join(3)
+    assert not tick.is_alive() and not stop.is_alive()
+    assert state.load()["mode"] == "manual_stop"
+    assert not stream.status()["desired"]

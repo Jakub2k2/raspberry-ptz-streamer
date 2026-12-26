@@ -88,13 +88,15 @@ async function refreshStatus() {
     const s = await api("/api/status");
     const live = s.stream.running;
     const mode = s.control.mode;
+    const phase = s.stream.phase || (live ? "streaming" : "stopped");
+    const streamLabel = {simulation: "LIVE (SYMULACJA)", streaming: "LIVE", starting: "STARTING", retrying: "RETRYING", stopped: "STOPPED"}[phase] || "STOPPED";
 
     document.getElementById("clockText").textContent = `${s.schedule.now_local} (${s.schedule.tz})`;
     document.getElementById("liveDot").className = `brand-dot ${live ? "live" : ""}`;
 
     const streamBadge = document.getElementById("streamBadge");
-    streamBadge.textContent = live ? (s.stream.dry_run_active ? "LIVE (DRY-RUN)" : "LIVE") : "STOPPED";
-    streamBadge.className = `badge ${live ? "badge-live" : "badge-stop"}`;
+    streamBadge.textContent = streamLabel;
+    streamBadge.className = `badge ${live ? "badge-live" : s.stream.desired ? "badge-warn" : "badge-stop"}`;
 
     const modeMap = {
       auto: ["TRYB: AUTO", "badge-ok"],
@@ -122,14 +124,14 @@ async function refreshStatus() {
     }
 
     const heroState = document.getElementById("heroState");
-    heroState.textContent = live ? (s.stream.dry_run_active ? "LIVE (SYMULACJA)" : "LIVE") : "STOPPED";
+    heroState.textContent = streamLabel;
     heroState.className = `hero-state ${live ? "live" : ""}`;
 
     let detail = s.stream.last_error
       ? `Ostatni błąd: ${s.stream.last_error}`
       : live
         ? `Aktywny od: ${fmtIso(s.stream.started_at)} | Restartów: ${s.stream.restart_count}`
-        : `Stan spoczynku. Tryb: ${mText}`;
+        : s.stream.desired ? "Oczekiwanie na dane wyjściowe FFmpeg…" : `Stan spoczynku. Tryb: ${mText}`;
     document.getElementById("heroDetail").textContent = detail;
 
     // Schedule card
@@ -146,12 +148,12 @@ async function refreshStatus() {
     // Health card
     const h = s.health;
     const audioMap = {
-      jack: `Jack 3.5 mm (${esc(s.config_summary.audio_device || "domyślne")})`,
+      jack: `USB / Jack (${esc(s.config_summary.audio_device || "domyślne")})`,
       rtsp: "Z kamery (RTSP)",
       silent: "Cisza (test)",
     };
     document.getElementById("dashHealth").innerHTML = [
-      kvRow("Port RTSP kamery", h.camera_rtsp_port ? `OK (${esc(h.camera_endpoint || "dry-run")})` : `Niedostępny (${esc(h.camera_endpoint || "brak")})`, h.camera_rtsp_port ? "ok-text" : "err-text"),
+      kvRow("Port TCP kamery", h.camera_rtsp_port ? `OK (${esc(h.camera_endpoint || "dry-run")})` : `Niedostępny (${esc(h.camera_endpoint || "brak")})`, h.camera_rtsp_port ? "ok-text" : "err-text"),
       kvRow("Źródło audio", audioMap[s.config_summary.audio_source] || esc(s.config_summary.audio_source)),
       kvRow("YouTube RTMPS", h.youtube_reachable ? "Dostępny" : "Brak połączenia", h.youtube_reachable ? "ok-text" : "err-text"),
       kvRow("FFmpeg / FFprobe", `${s.stream.ffmpeg_available ? "OK" : "Brak"} / ${s.stream.ffprobe_available ? "OK" : "Brak"}`, s.stream.ffmpeg_available ? "ok-text" : "err-text"),
@@ -171,7 +173,7 @@ async function refreshStatus() {
     document.getElementById("dashWatchdog").innerHTML = [
       kvRow("Blokada usypiania", pwLabel, pw.active ? "ok-text" : pw.mode === "off" ? "" : "warn-text"),
       kvRow("Uruchomienia (boot)", String(w.boot_count)),
-      kvRow("Ostatni udany stream", fmtIso(w.last_successful_stream_at)),
+      kvRow("Ostatni start danych FFmpeg", fmtIso(w.last_successful_stream_at)),
       kvRow("Retencja YouTube 24h", s.youtube.deletion_enabled ? "Aktywna" : "Fail-closed (wyłączona)", "warn-text"),
     ].join("");
 
@@ -189,6 +191,7 @@ async function refreshStatus() {
 
     // System info
     document.getElementById("sysInfo").innerHTML = [
+      kvRow("Wersja programu", esc(s.system.version || "1.0.0")),
       kvRow("Platforma", esc(s.system.platform)),
       kvRow("Python", esc(s.system.python)),
       kvRow("Katalog danych", esc(s.system.data_dir)),
@@ -216,7 +219,7 @@ async function loadLogs() {
     document.getElementById("dashLogs").innerHTML = renderList(data.events.slice(0, 8));
     document.getElementById("fullLogs").innerHTML = renderList(filtered);
     document.getElementById("ffmpegLogs").textContent =
-      data.ffmpeg_stderr.length ? data.ffmpeg_stderr.join("\n") : "Brak logów FFmpeg.";
+      data.ffmpeg_stderr.length ? [...data.ffmpeg_stderr].reverse().join("\n") : "Brak logów FFmpeg.";
   } catch (err) {
     console.error(err);
   }
@@ -226,7 +229,7 @@ async function loadLogs() {
 document.getElementById("btnStart").addEventListener("click", async () => {
   try {
     await api("/api/stream/start", { method: "POST" });
-    showToast("Uruchomiono ręcznie (tryb MANUAL START)");
+    showToast("Zlecono uruchomienie (tryb MANUAL START)");
     refreshStatus();
     loadLogs();
   } catch (e) { showToast(e.message, "error"); }
@@ -244,7 +247,7 @@ document.getElementById("btnStop").addEventListener("click", async () => {
 document.getElementById("btnRestart").addEventListener("click", async () => {
   try {
     await api("/api/stream/restart", { method: "POST" });
-    showToast("Zrestartowano proces FFmpeg z bieżącymi ustawieniami");
+    showToast("Zlecono restart FFmpeg z bieżącymi ustawieniami");
     refreshStatus();
     loadLogs();
   } catch (e) { showToast(e.message, "error"); }
@@ -587,7 +590,7 @@ document.getElementById("btnDetectAudio").addEventListener("click", async () => 
     }
     const devs = res.devices || [];
     if (!devs.length) {
-      box.innerHTML = `<span class="warn-text">Nie wykryto wejść audio (${esc(res.os)}). Podłącz kabel jack 3.5 mm i spróbuj ponownie.</span>`;
+      box.innerHTML = `<span class="warn-text">Nie wykryto wejść audio (${esc(res.os)}). Podłącz interfejs USB lub wejście Jack i spróbuj ponownie.</span>`;
       return;
     }
     box.innerHTML = `<div><strong>Wykryte wejścia audio (${esc(res.os)} / ${esc(res.driver)}):</strong> kliknij, aby wybrać</div>
@@ -707,6 +710,34 @@ document.getElementById("btnProbeRtsp").addEventListener("click", async () => {
     loadLogs();
   } catch (err) {
     box.innerHTML = `<span class="err-text">Błąd: ${esc(err.message)}</span>`;
+  }
+});
+
+document.getElementById("btnTestPipeline").addEventListener("click", async () => {
+  const button = document.getElementById("btnTestPipeline");
+  const box = document.getElementById("pipelineResult");
+  button.disabled = true;
+  box.hidden = false;
+  box.textContent = "Testowanie zapisanej konfiguracji FFmpeg lokalnie…";
+  try {
+    const res = await api("/api/diagnostics/test-pipeline", { method: "POST" });
+    box.innerHTML = res.ok
+      ? `<span class="ok-text">Tor FFmpeg OK: ${esc(res.output_seconds.toFixed(1))} s danych FLV; nic nie wysłano na YouTube.</span>`
+      : `<span class="err-text">Błąd: ${esc(res.error)}</span>`;
+    loadLogs();
+  } catch (err) {
+    box.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.getElementById("btnCopyFfmpegLogs").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(document.getElementById("ffmpegLogs").textContent);
+    showToast("Skopiowano log FFmpeg");
+  } catch {
+    showToast("Nie można skopiować automatycznie; zaznacz tekst logu ręcznie", "error");
   }
 });
 

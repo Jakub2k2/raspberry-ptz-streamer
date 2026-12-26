@@ -67,7 +67,7 @@ async def lifespan(_app: FastAPI):
         power.manager.disable()
 
 
-app = FastAPI(title="Raspberry PTZ Streamer", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Raspberry PTZ Streamer", version="1.1.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -230,6 +230,7 @@ def api_status():
             ),
         },
         "system": {
+            "version": app.version,
             "platform": platform.platform(),
             "python": sys.version.split()[0],
             "data_dir": str(settings.resolved_data_dir),
@@ -239,34 +240,27 @@ def api_status():
 
 @app.post("/api/stream/start")
 def api_stream_start():
-    cfg = config_store.get_config()
-    timeout_min = int(cfg.get("manual_override_timeout_minutes") or 0)
-    state.set_mode("manual_start", "przycisk START w panelu", timeout_minutes=timeout_min)
-    st = stream.start_stream(reason="ręczny START")
-    power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), True)
+    st = sched_mod.select_manual_mode("manual_start", "przycisk START w panelu")
     return {"mode": "manual_start", "stream": st}
 
 
 @app.post("/api/stream/stop")
 def api_stream_stop():
-    cfg = config_store.get_config()
-    timeout_min = int(cfg.get("manual_override_timeout_minutes") or 0)
-    state.set_mode("manual_stop", "przycisk STOP w panelu", timeout_minutes=timeout_min)
-    st = stream.stop_stream(reason="ręczny STOP")
-    power.manager.reconcile(str(cfg.get("keep_awake_mode", "always")), False)
+    st = sched_mod.select_manual_mode("manual_stop", "przycisk STOP w panelu")
     return {"mode": "manual_stop", "stream": st}
 
 
 @app.post("/api/stream/restart")
 def api_stream_restart():
-    st = stream.restart_stream(reason="ręczny restart z panelu")
+    st = sched_mod.restart_active_stream()
+    if st is None:
+        raise HTTPException(409, "Transmisja jest zatrzymana. Użyj START, aby ją jawnie uruchomić.")
     return {"ok": True, "stream": st}
 
 
 @app.post("/api/mode/auto")
 def api_mode_auto():
-    state.set_mode("auto", "powrót do harmonogramu")
-    reconcile = sched_mod.tick()
+    reconcile = sched_mod.return_to_auto()
     return {"mode": "auto", "reconcile": reconcile, "stream": stream.status()}
 
 
@@ -358,6 +352,14 @@ def api_probe_rtsp(req: ProbeRequest | None = None):
     result = stream.probe_rtsp(url, transport)
     level = "info" if result.get("ok") else "warning"
     state.add_log(level, "diagnostics", f"Test RTSP ffprobe: {'OK' if result.get('ok') else result.get('error')}")
+    return result
+
+
+@app.post("/api/diagnostics/test-pipeline")
+def api_test_pipeline():
+    result = stream.probe_pipeline()
+    state.add_log("info" if result.get("ok") else "warning", "diagnostics",
+                  f"Test toru FFmpeg bez YouTube: {'OK' if result.get('ok') else result.get('error')}")
     return result
 
 

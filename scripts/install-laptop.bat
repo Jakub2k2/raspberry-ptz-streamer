@@ -39,9 +39,10 @@ if errorlevel 1 (
 
 if not exist ".venv\Scripts\python.exe" (
   python -m venv .venv
+  if errorlevel 1 goto failed
 )
-".venv\Scripts\python.exe" -m pip install --upgrade pip
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+if errorlevel 1 goto failed
 
 echo.
 echo [4/4] Opcjonalna konfiguracja zasilania i zapory (Windows)...
@@ -52,3 +53,10 @@ echo     netsh advfirewall firewall add rule name="PTZ Streamer 8080" dir=in act
 echo.
 echo Instalacja zakonczona! Uruchom teraz: scripts\run-local.bat
 pause
+
+exit /b 0
+
+:failed
+echo BLAD: Instalacja nie powiodla sie. Sprawdz powyzszy komunikat.
+pause
+exit /b 1
